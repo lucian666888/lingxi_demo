@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>灵犀 · 交互叙事 Demo</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
+    <!-- 由 FastAPI 在 GET / 时替换为真实列表；直接双击打开 html 时保持空数组 -->
+    <script type="application/json" id="boot-saved-scripts-json">{"uploads":[]}</script>
+  </head>
+  <body class="narrative-shell">
+    <div id="presence-vignette" class="presence-vignette" aria-hidden="true"></div>
+    <div id="ink-veil" class="ink-veil" aria-hidden="true"></div>
+    <div id="app-toast" class="app-toast" role="status" aria-live="polite"></div>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="logo" aria-hidden="true"></div>
+          <div>
+            <h1 class="app-title">灵犀</h1>
+          </div>
+        </div>
+      </header>
+
+      <div class="layout">
+        <section class="main-col">
+          <div class="panel pad panel-main-story">
+            <div class="triptych-channel-row">
+              <div class="triptych-col triptych-col--read scroll-chromeless">
+                <div class="reading-region" aria-labelledby="reading-section-label">
+                  <div class="section-heading section-heading--narrative">
+                    <span class="section-kicker" id="reading-section-label">叙写</span>
+                    <h2 class="section-title">正在阅读</h2>
+                  </div>
+                  <p class="hint reading-narrative-hint text-quiet">
+                    下方正文即<strong>叙写展示区</strong>：信道「并入成稿」「本线定稿」等由模型改过的成稿会出现在这里；若有场记扩写层，也会叠在同一视窗内（见灰条说明是否已写入剧本层）。
+                  </p>
+                  <p class="beat-context-line" id="beat-context-line" aria-live="polite"></p>
+                  <div class="reading-head-row">
+                    <p class="beat-title" id="beat-title">加载中……</p>
+                    <span class="badge paused" id="badge-paused" style="display: none">时间凝滞 · 可开口</span>
+                  </div>
+                  <p id="beat-expand-badge" class="beat-expand-badge" hidden aria-live="polite"></p>
+                  <div id="beat-view-anchor" class="beat-view-anchor" tabindex="-1" aria-hidden="true"></div>
+                  <div class="view-toolbar">
+                    <button type="button" class="btn" id="btn-view-prev" title="快捷键 ↑">上一屏</button>
+                    <span
+                      class="view-indicator"
+                      id="view-indicator"
+                      title="约 400 字一屏，按句切分"
+                      >第 1/1 屏</span
+                    >
+                    <button type="button" class="btn" id="btn-view-next" title="快捷键 ↓（末屏则进入下一场）">下一屏</button>
+                  </div>
+                  <pre class="body read-window narrative-body scroll-chromeless" id="beat-body"></pre>
+                </div>
+              </div>
+
+              <div class="triptych-col triptych-col--bridge scroll-chromeless">
+                <div class="section-heading section-heading--channel section-heading--compact">
+                  <span class="section-kicker">人物</span>
+                  <h3 class="section-title section-title--sm">接通对象</h3>
+                </div>
+                <p class="text-meta-italic side-tagline triptych-tagline">
+                  只选剧中人：此刻与谁说话，故事便朝谁的耳畔倾斜。<br />
+                  换一人，回声与语气也会不同。
+                </p>
+                <div class="channel-block channel-block--triptych">
+                  <div class="character-channel-wrap">
+                    <button
+                      type="button"
+                      class="character-card"
+                      id="character-card-btn"
+                      aria-haspopup="listbox"
+                      aria-expanded="false"
+                      aria-label="选择要对话的剧中人物"
+                    >
+                      <div class="character-card-portrait" id="character-card-portrait" aria-hidden="true"></div>
+                      <div class="character-card-body">
+                        <span class="character-card-name" id="character-card-name">—</span>
+                        <span class="character-card-mood" id="character-card-mood"></span>
+                        <span class="character-card-bond" id="character-card-bond"></span>
+                      </div>
+                      <span class="character-card-chevron" aria-hidden="true">▾</span>
+                    </button>
+                    <div
+                      id="character-picker-popover"
+                      class="character-picker-popover scroll-chromeless"
+                      hidden
+                      role="listbox"
+                      aria-label="角色列表"
+                    ></div>
+                    <select id="character" class="sr-only-select" aria-label="选择人物（备用）" tabindex="-1"></select>
+                  </div>
+                  <!-- 紧接在「人物 / 接通对象」名片下方，独立成块便于看见 -->
+                  <div id="character-trust-section" class="character-trust-section" hidden>
+                    <p class="character-trust-section-title">信任度设置</p>
+                    <p class="character-trust-section-hint text-quiet">
+                      五档：完全不信任 → 不信任 → 中立 → 信任 → 完全信任。档位越高，越倾向听从你清晰、当场可做的指示。
+                    </p>
+                    <div id="character-trust-row" class="character-trust-row">
+                      <span class="character-trust-label" id="character-trust-label">档位</span>
+                      <select id="trust-level" class="trust-level-select trust-level-select--card" aria-label="信任度五档">
+                        <option value="1">1 · 完全不信任</option>
+                        <option value="2">2 · 不信任</option>
+                        <option value="3" selected>3 · 中立</option>
+                        <option value="4">4 · 信任</option>
+                        <option value="5">5 · 完全信任</option>
+                      </select>
+                      <button type="button" class="btn ghost btn-trust-inline" id="btn-trust-apply">刻入</button>
+                    </div>
+                  </div>
+                  <p id="character-inference-hint" class="hint channel-block-hint" style="display: none"></p>
+                </div>
+              </div>
+
+              <div class="triptych-col triptych-col--voice scroll-chromeless">
+                <div class="section-heading section-heading--voice">
+                  <span class="section-kicker">开口</span>
+                  <h3 class="section-title section-title--sm">留下一句话</h3>
+                </div>
+                <div class="channel-block channel-block-im channel-block--triptych">
+                  <div class="dialog-flow-controls">
+                    <button type="button" class="btn btn-ritual btn-breathhold" id="btn-pause">屏息凝神</button>
+                    <button type="button" class="btn btn-ritual btn-unpause" id="btn-resume">让时间继续流动</button>
+                  </div>
+                  <div class="voice-chat-stack">
+                    <div
+                      id="transcript"
+                      class="im-thread im-thread--voice-dock transcript-hover-scroll transcript-thread-scroll"
+                      tabindex="0"
+                      aria-label="对话消息"
+                    ></div>
+                    <div class="im-composer im-composer--voice-dock" id="im-composer">
+                      <p id="storyline-gate-hint" class="storyline-gate-hint" hidden></p>
+                      <textarea id="msg" rows="3" class="scroll-chromeless" placeholder="世界在听。你想留下什么？"></textarea>
+                      <div class="dialog-send-row">
+                        <button type="button" class="btn primary btn-send-ripple" id="btn-send">掷入叙事</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="flash" class="flash im-flash" style="display: none"></div>
+                  <pre id="pipeline" class="pipeline-data-dump" hidden aria-hidden="true"></pre>
+                </div>
+              </div>
+            </div>
+
+            <div class="region-divider" role="presentation"></div>
+
+            <section class="deck-ops-card" aria-labelledby="deck-ops-heading">
+              <details class="deck-ops-fold" id="deck-ops-fold" open>
+                <summary class="deck-ops-fold-summary">
+                  <span class="section-kicker deck-ops-fold-kicker">剧本与存档</span>
+                  <span class="deck-ops-fold-title-row">
+                    <h3 class="section-title section-title--sm" id="deck-ops-heading">作品与场次</h3>
+                    <span class="deck-ops-fold-chevron" aria-hidden="true"></span>
+                  </span>
+                  <span class="deck-ops-fold-hint text-quiet">设置完成后可收起；随时再点开上传、换作品或「下一场」。</span>
+                </summary>
+                <div class="deck-ops-fold-body">
+              <p class="text-quiet deck-ops-lead">
+                先填写作品名称，再上传 <code>.txt</code>。下方列表可再次打开历史作品；与上方正文区分，避免弄混。
+              </p>
+              <div class="toolbar deck-toolbar">
+                <div class="script-group script-group-upload">
+                  <span class="field-label-inline">作品名</span>
+                  <input
+                    id="upload-work-name"
+                    class="upload-work-name"
+                    type="text"
+                    maxlength="64"
+                    placeholder="必填，将建文件夹保存"
+                    aria-label="作品名称"
+                  />
+                  <label id="script-upload-zone" class="file-btn file-btn-primary" title="选择本地 .txt 上传">
+                    上传剧本
+                    <input id="file-input" type="file" accept=".txt,text/plain" />
+                  </label>
+                  <button type="button" class="btn ghost" id="btn-saved-scripts" title="打开已保存的作品列表">
+                    已存剧本
+                  </button>
+                  <span id="script-source-label" class="script-source-label" aria-live="polite"></span>
+                </div>
+                <span class="toolbar-spacer"></span>
+                <button type="button" class="btn primary" id="btn-next">下一场</button>
+              </div>
+
+              <details class="upload-records" id="upload-records-details">
+                <summary class="upload-records-summary">本机已保存的作品列表</summary>
+                <p class="text-quiet upload-records-hint">
+                  目录 <code>data/uploads/&lt;作品名&gt;/</code>：<code>script.txt</code> 为剧本文；<code>narrative.json</code> 为脉络；<code>characters.json</code> 为角色；<code>session_state.json</code> 为进度。点列表项可打开；删除不可恢复。
+                </p>
+                <p id="upload-records-status" class="text-quiet upload-records-status">加载中……</p>
+                <ul id="upload-records-list" class="upload-records-list scroll-chromeless"></ul>
+              </details>
+
+              <details class="storylines-fold" id="storylines-fold">
+                <summary>故事线</summary>
+                <div class="storylines-toolbar">
+                  <label class="storyline-new-label"
+                    >备注（可选）
+                    <input
+                      id="storyline-remark"
+                      type="text"
+                      maxlength="72"
+                      class="storyline-new-input"
+                      placeholder="填写则命名为「故事线N_备注」"
+                      autocomplete="off"
+                    />
+                  </label>
+                  <button type="button" class="btn primary" id="btn-storyline-create">新建故事线</button>
+                  <button type="button" class="btn btn-storyline-merge-dialogue" id="btn-storyline-merge-dialogue" hidden>信道并稿</button>
+                  <button type="button" class="btn ghost" id="btn-storyline-close-arc">本线定稿（成稿+线索）</button>
+                </div>
+                <p id="storylines-status" class="text-quiet storyline-status" aria-live="polite"></p>
+                <ul id="storylines-list" class="storylines-list scroll-chromeless"></ul>
+              </details>
+
+              <details class="creator-branch-fold" id="creator-branch-fold">
+                <summary>创作者 · 支线（本地演示）</summary>
+                <p class="hint creator-branch-lead">
+                  系统<strong>不会</strong>自动切入支线。先配置入口方向关键词；当池中成熟种子的方向与之匹配时，接通对象面板会提示；你在此将某支线「激活」后，后续种子事件提示会带上该线标签。
+                </p>
+                <form id="creator-branch-form" class="creator-branch-form">
+                  <label class="creator-branch-label"
+                    >支线名称
+                    <input id="cb-name" type="text" maxlength="120" class="creator-branch-input" placeholder="例如：信任某角色线" />
+                  </label>
+                  <label class="creator-branch-label"
+                    >前提 / 矛盾（可选）
+                    <textarea id="cb-premise" class="creator-branch-textarea" rows="2" placeholder="前提设定"></textarea>
+                    <textarea id="cb-conflict" class="creator-branch-textarea" rows="2" placeholder="核心矛盾"></textarea>
+                  </label>
+                  <label class="creator-branch-label"
+                    >入口方向关键词（逗号分隔，与模型种子的 direction 文本做宽松匹配）
+                    <input
+                      id="cb-required"
+                      type="text"
+                      class="creator-branch-input"
+                      placeholder="关键词1, 关键词2"
+                    />
+                  </label>
+                  <button type="button" class="btn ghost" id="btn-cb-save">保存支线（未激活）</button>
+                </form>
+                <ul id="creator-branch-list" class="creator-branch-list scroll-chromeless"></ul>
+              </details>
+              </div>
+              </details>
+            </section>
+
+            <section
+              class="story-tree-panel story-tree-panel--below-deck panel pad memory-journal scroll-chromeless"
+              aria-labelledby="story-tree-title"
+            >
+              <div class="story-tree-head">
+                <div class="story-tree-title-block">
+                  <span class="section-kicker story-tree-kicker">线索</span>
+                  <h2 id="story-tree-title" class="story-tree-title">调查笔记 · 线索脉络</h2>
+                </div>
+                <span id="narrative-tree-meta" class="story-tree-badge"></span>
+                <button
+                  type="button"
+                  class="btn ghost btn-enrich-tree"
+                  id="btn-enrich-tree"
+                  title="调用 DeepSeek 重绘梗概图与角色推断（需 API，较慢）"
+                >
+                  唤醒深层解析
+                </button>
+              </div>
+              <div id="narrative-tree-host" class="narrative-tree-host scroll-chromeless"></div>
+            </section>
+          </div>
+        </section>
+      </div>
+
+      <details class="settings-panel panel pad settings-bottom" id="ds-settings">
+        <summary class="settings-summary">高级 · API 与密钥（DeepSeek）</summary>
+        <p class="hint" style="margin-top: 8px">
+          <strong>一般只需填写下面的 API Key。</strong>服务端已默认使用 DeepSeek 官方地址 <code>https://api.deepseek.com</code> 与模型
+          <code>deepseek-chat</code>，无需你再提供 Base / Model，除非你改用自建网关或其它模型。
+        </p>
+        <p class="hint">
+          仅适合本地演示：密钥以明文写入本地文件。若同时设置了系统环境变量 <code>DEEPSEEK_API_KEY</code>，则<strong>以环境变量为准</strong>。
+        </p>
+        <div id="ds-env-hint" class="hint" style="margin-top: 6px"></div>
+        <label class="field field-single">
+          <span>API Key（留空表示不修改已保存的 Key）</span>
+          <input type="password" id="ds-api-key" autocomplete="new-password" placeholder="粘贴 DeepSeek API Key" />
+        </label>
+        <p class="hint" style="margin-top: 8px">
+          保存后下方会出现简短提示。请通过浏览器访问运行中的服务地址（例如 <code>http://127.0.0.1:8765</code>），勿直接双击打开磁盘上的 html。
+        </p>
+        <details class="adv-settings">
+          <summary class="adv-summary">高级设置（可选：自定义 API 地址或模型名）</summary>
+          <div class="settings-grid">
+            <label class="field">
+              <span>API Base</span>
+              <input type="text" id="ds-api-base" autocomplete="off" placeholder="默认 https://api.deepseek.com" />
+            </label>
+            <label class="field">
+              <span>Model</span>
+              <input type="text" id="ds-model" autocomplete="off" placeholder="默认 deepseek-chat" />
+            </label>
+          </div>
+        </details>
+        <label class="inline-check">
+          <input type="checkbox" id="ds-clear-key" />
+          清除已保存的 Key（仅影响本地文件，不影响环境变量）
+        </label>
+        <div class="settings-actions">
+          <button type="button" class="btn primary btn-settings-save" id="btn-ds-save">保存密钥</button>
+          <button type="button" class="btn ghost btn-settings-secondary" id="btn-ds-reload">重新读取</button>
+        </div>
+        <div id="ds-settings-flash" class="flash" style="display: none; margin-top: 10px"></div>
+      </details>
+    </div>
+
+    <script src="/static/vendor/mermaid.min.js"></script>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
