@@ -266,6 +266,8 @@ def trust_snapshot(session: Any, character_id: str, char: dict[str, Any]) -> dic
         seeds_for_character,
     )
 
+    from app.narrative_engine import character_runtime_mood_for_prompt, character_runtime_stance_for_prompt
+
     st = ensure_trust_state(session, character_id, char)
     lv = int(st["trust_level"])
     ns = getattr(session, "narrative_state", None) or {}
@@ -274,14 +276,15 @@ def trust_snapshot(session: Any, character_id: str, char: dict[str, Any]) -> dic
     pool = ensure_seed_pool(ns)
     ready = get_ready_seeds(seeds_for_character(pool, str(character_id)))
     prof = get_dialogue_profile(lv)
+    cid_snap = str(character_id or "").strip()
     return {
         "character_id": character_id,
         "trust_level": lv,
         "trust_label": trust_label(lv),
         "variant_trusted": composite_variant_trusted_from_level(lv),
         "recent_history": list(st.get("history") or [])[-6:],
-        "character_mood": (ns.get("character_mood") or "")[:120],
-        "character_stance": (ns.get("character_stance") or "")[:200],
+        "character_mood": character_runtime_mood_for_prompt(session, cid_snap)[:120],
+        "character_stance": character_runtime_stance_for_prompt(session, cid_snap)[:200],
         "pending_seeds": list(ns.get("pending_seeds") or [])[-5:],
         "trust_delayed_pending": bool(getattr(session, "trust_delayed", None)),
         "silent_scale_narrative": str(ns.get("silent_scale_narrative") or "")[:220],

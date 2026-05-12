@@ -7,10 +7,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.parser import Beat, parse_script
+from app.reading_settings import reading_page_chars
 from app.narrative_engine import (
     build_accumulated_story,
+    build_channel_runtime_constraint_block,
     build_character_reply,
+    character_runtime_mood_for_prompt,
+    effective_channel_interaction_mode,
+    ensure_runtime_character_row,
     explain_pipeline,
+    format_recent_channel_transcript_for_prompt,
     load_characters,
     render_beat_body,
     truncated_established_beat_body,
@@ -22,10 +28,11 @@ from app.dialogue_profile import (
     get_dialogue_profile,
     silent_scale_fallback_line,
 )
+from app.deepseek_settings_store import effective_llm_max_tokens_and_temperature
 from app.llm_deepseek import (
     build_system_prompt,
     build_user_prompt,
-    call_deepseek_chat,
+    call_deepseek_chat_with_creator_constraints,
     call_mature_seed_event_narrative,
     deepseek_configured,
     parse_llm_json,
@@ -85,6 +92,26 @@ from app.knowledge_state import (
 )
 
 
+def resync_channel_turn_seq_from_transcript(session: Session) -> None:
+    """从已有 transcript 的 turn_id 恢复 channel_turn_seq，避免载入存档后新轮次与旧 id 冲突。"""
+    mx = 0
+    for t in getattr(session, "transcript", None) or []:
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("turn_id")
+        if tid is None:
+            continue
+        try:
+            mx = max(mx, int(tid))
+        except (TypeError, ValueError):
+            continue
+    try:
+        cur = int(getattr(session, "channel_turn_seq", 0) or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    session.channel_turn_seq = max(cur, mx)
+
+
 def get_char_dict(session: Session, cid: str) -> dict[str, Any] | None:
     cid = str(cid).strip()
     if not cid:
@@ -103,15 +130,22 @@ def resolve_char_dict_for_trust(session: Session) -> tuple[str, dict[str, Any]] 
     """
     当前接通对象对应的角色卡（用于信任度 UI / trust-set）。
     与 state 里展示的 characters 一致，避免因 id 空白字符等导致匹配失败。
+    未显式选择时与会话发消息路径一致：用工单人物列表中的第一位（避免 UI 已默认选中但 trust-set 报「无可用的对话对象」）。
     """
     cid = str(session.selected_character_id or "").strip()
-    if not cid:
-        return None
-    ch = get_char_dict(session, cid)
-    if not ch:
-        return None
-    key = str(ch.get("id", "")).strip() or cid
-    return key, ch
+    if cid:
+        ch = get_char_dict(session, cid)
+        if ch:
+            key = str(ch.get("id", "")).strip() or cid
+            return key, ch
+    if session.script_characters:
+        for c in session.script_characters:
+            if not isinstance(c, dict):
+                continue
+            key = str(c.get("id", "")).strip()
+            if key:
+                return key, c
+    return None
 
 
 def knowledge_state_preview_for_api(session: Session) -> dict[str, Any] | None:
@@ -128,7 +162,7 @@ def knowledge_state_preview_for_api(session: Session) -> dict[str, Any] | None:
 
 
 def has_audience_dialogue(session: Session) -> bool:
-    """是否在暂停态向角色发送过至少一条观众消息（有内容）。"""
+    """是否已向角色发送过至少一条有内容的观众（信道）消息。"""
     for t in session.transcript:
         if not isinstance(t, dict):
             continue
@@ -140,7 +174,7 @@ def has_audience_dialogue(session: Session) -> bool:
 
 
 def narrative_tree_for_api(session: Session) -> dict[str, Any] | None:
-    """API 返回用：无观众对话时只给场次单链，不展示分支转折点与对话支线。"""
+    """API 返回用：无观众对话时只给正文递进单链，不展示分支转折点与对话支线。"""
     nt = session.narrative_tree
     if not isinstance(nt, dict):
         return None
@@ -155,7 +189,7 @@ def narrative_tree_meta_for_api(session: Session) -> dict[str, Any]:
     if not has_audience_dialogue(session):
         m["display"] = "main_path_only"
         m["display_hint"] = (
-            "尚未在暂停态发送过观众消息：剧情树为单向场次递进；发送后才会合并分支与对话支线。"
+            "尚未通过信道发送过观众消息：剧情树为单向递进；发送后才会合并分支与对话支线。"
         )
     else:
         m["display"] = "full"
@@ -168,7 +202,6 @@ class Session:
     id: str
     beats: list[Beat]
     beat_index: int = 0
-    paused: bool = False
     audience_trusted: bool | None = None
     selected_character_id: str = "lin_zhou"
     transcript: list[dict[str, Any]] = field(default_factory=list)
@@ -189,7 +222,7 @@ class Session:
     """内心状态、待呈现种子等（由模型或规则写入）。"""
     narrative_state: dict[str, Any] = field(default_factory=dict)
     trust_turn_seq: int = 0
-    """延迟验证：后续场次印证/证伪观众判断时由 trust_state 调整信任度。"""
+    channel_turn_seq: int = 0
     trust_delayed: dict[str, Any] | None = None
     pending_view_chunk_index: int | None = None  # go-page 后一次性返回 view_chunk_index
 
@@ -236,7 +269,6 @@ class Session:
             }
         out: dict[str, Any] = {
             "session_id": self.id,
-            "paused": self.paused,
             "beat_index": self.beat_index,
             "total_beats": total,
             "ended": ended,
@@ -255,6 +287,7 @@ class Session:
             "trust_state": trust_snapshot(self, cid_trust, ch_trust) if ch_trust and cid_trust else None,
             "narrative_state": dict(self.narrative_state) if isinstance(self.narrative_state, dict) else {},
             "knowledge_state": knowledge_state_preview_for_api(self),
+            "reading_page_chars": reading_page_chars(),
         }
         out.update(storylines_meta_for_state_dict(self))
         out.update(plot_meta_for_state_dict(self))
@@ -275,7 +308,7 @@ STORE: dict[str, Session] = {}
 
 def reload_session_script_from_text(session: Session, text: str) -> None:
     """
-    从某一故事线目录的 script.txt 内容重建场次（beats），用于切换故事线或多套平行剧本副本。
+    从某一故事线目录的 script.txt 内容重建正文分段（beats，通常为一段），用于切换故事线或多套平行剧本副本。
     """
     raw = (text or "").strip()
     if not raw:
@@ -346,14 +379,19 @@ def apply_script_character_inference(session: Session, *, use_llm: bool = True) 
     seed_knowledge_for_script_characters(session)
 
 
-def refresh_script_characters_bridge_adjudication(session: Session) -> None:
+def refresh_script_characters_bridge_adjudication(
+    session: Session, *, trust_disk_bridge_order: bool = False
+) -> None:
     """
     从磁盘恢复旧 characters.json 或切换故事线子目录后：
     - 始终按 name 契约过滤（去掉衣柜/固执等误标，无需 DeepSeek）；
-    - 若已配置 DeepSeek，再对过滤后的列表做一次「接通对象」模型裁定（不重跑全文角色推断）。
+    - trust_disk_bridge_order=True（打开已存剧本、切换故事线且人物来自 data 下 JSON）时：
+      仅按磁盘 meta 中的 bridge_keep_ids + 剧本 SHA 重排接通顺序，**不调用** DeepSeek；
+    - 否则若已配置 DeepSeek，再对过滤后的列表做一次「接通对象」模型裁定（不重跑全文角色推断）。
     """
     from app.llm_deepseek import deepseek_configured
     from app.script_inference import (
+        _bridge_targets_order_from_disk_cache,
         _maybe_adjudicate_bridge_targets_with_llm,
         filter_bridge_character_rows,
         heuristic_characters_fallback,
@@ -382,6 +420,26 @@ def refresh_script_characters_bridge_adjudication(session: Session) -> None:
         meta["default_character_id"] = nid
         session.selected_character_id = nid
         session.character_inference = meta
+        return
+
+    if trust_disk_bridge_order:
+        disk_order = _bridge_targets_order_from_disk_cache(text, list(chars), meta)
+        updated = disk_order if disk_order is not None else list(chars)
+        session.script_characters = updated
+        n0 = str(meta.get("note") or "").strip()
+        if disk_order is not None:
+            meta["note"] = (n0 + "；" if n0 else "") + "接通顺序沿用磁盘 bridge_keep_ids（未调用 DeepSeek）。"
+        else:
+            meta["note"] = (n0 + "；" if n0 else "") + "磁盘无可用 bridge_keep_ids 或与当前剧本 SHA 不一致，按过滤后列表原序（未调用 DeepSeek）。"
+        session.character_inference = meta
+        dcid = meta.get("default_character_id")
+        allowed = {str(c.get("id")) for c in updated if c.get("id")}
+        if isinstance(dcid, str) and dcid in allowed:
+            session.selected_character_id = dcid
+        elif updated:
+            session.selected_character_id = str(updated[0].get("id") or "u0")
+            if isinstance(dcid, str) and dcid not in allowed:
+                meta["default_character_id"] = session.selected_character_id
         return
 
     if not deepseek_configured():
@@ -415,7 +473,6 @@ def build_session_state_payload(session: Session) -> dict[str, Any]:
     td = session.trust_delayed
     return {
         "beat_index": int(session.beat_index),
-        "paused": bool(session.paused),
         "audience_trusted": session.audience_trusted,
         "selected_character_id": str(session.selected_character_id or ""),
         "transcript": copy.deepcopy(list(session.transcript)),
@@ -425,6 +482,7 @@ def build_session_state_payload(session: Session) -> dict[str, Any]:
         else {},
         "trust_delayed": copy.deepcopy(dict(td)) if isinstance(td, dict) else None,
         "trust_turn_seq": int(session.trust_turn_seq),
+        "channel_turn_seq": int(getattr(session, "channel_turn_seq", 0) or 0),
         "last_engine": session.last_engine,
     }
 
@@ -441,7 +499,6 @@ def apply_upload_session_snapshot(session: Session, state: dict[str, Any]) -> No
     if bi > total:
         bi = total
     session.beat_index = bi
-    session.paused = bool(state.get("paused", False))
     at = state.get("audience_trusted")
     session.audience_trusted = at if at is None or isinstance(at, bool) else None
 
@@ -472,15 +529,51 @@ def apply_upload_session_snapshot(session: Session, state: dict[str, Any]) -> No
     except (TypeError, ValueError):
         session.trust_turn_seq = 0
 
+    try:
+        session.channel_turn_seq = max(0, int(state.get("channel_turn_seq", 0)))
+    except (TypeError, ValueError):
+        session.channel_turn_seq = 0
+    resync_channel_turn_seq_from_transcript(session)
+
     le = state.get("last_engine")
     session.last_engine = str(le) if isinstance(le, str) else (le if le is None else str(le))
 
     rehydrate_session_from_active_storyline_vault(session)
 
 
-def process_message(session: Session, text: str, viewport_chunk_index: int | None = None) -> dict[str, Any]:
-    if not session.paused:
-        return {"ok": False, "error": "请先暂停剧情，再与角色对话。"}
+def sanitize_read_context_anchor(raw: Any) -> dict[str, Any] | None:
+    """客户端传来的插入点上下文：裁剪长度；与前端 resolveReadSpotOffsetFromAnchor 使用同一套键。"""
+    if not isinstance(raw, dict):
+        return None
+    before = str(raw.get("before") or "")[:280]
+    after = str(raw.get("after") or "")[:280]
+    try:
+        ofb = max(0, int(raw.get("o_fallback", 0)))
+    except (TypeError, ValueError):
+        ofb = 0
+    vc_raw = raw.get("view_chunk")
+    out_vc: int | None = None
+    if vc_raw is not None:
+        try:
+            out_vc = max(0, int(vc_raw))
+        except (TypeError, ValueError):
+            out_vc = None
+    if not before and not after and ofb == 0 and out_vc is None:
+        return None
+    out: dict[str, Any] = {"before": before, "after": after, "o_fallback": ofb}
+    if out_vc is not None:
+        out["view_chunk"] = out_vc
+    return out
+
+
+def process_message(
+    session: Session,
+    text: str,
+    viewport_chunk_index: int | None = None,
+    viewport_char_offset: int | None = None,
+    *,
+    read_context_anchor: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     try_auto_select_single_storyline(session)
     gate = chat_gate_message(session)
     if gate:
@@ -506,7 +599,7 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
     if not char:
         return {"ok": False, "error": "未找到角色配置。"}
 
-    beat_title = "（未知场次）"
+    beat_title = "（正文）"
     if 0 <= session.beat_index < len(session.beats):
         beat_title = session.beats[session.beat_index].title
 
@@ -519,9 +612,10 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
         viewport_chunk_index=viewport_chunk_index,
     )
     accumulated = (
-        "【已亲历剧情：截至当前场次左侧「当前屏」（含）为止；同场尚未展示的分页不视为角色已读】\n" + accumulated
+        "【已亲历剧情：截至左侧当前阅读段（含）为止；尚未展示在界面上的后续分段不视为角色已读】\n" + accumulated
     )
     commitments_block = format_commitments_for_dialogue(session, cid)
+    channel_tail = format_recent_channel_transcript_for_prompt(session, cid)
 
     raw_current_for_variant = (
         session.beats[session.beat_index].body
@@ -554,6 +648,7 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
         pool0 = ensure_seed_pool(session.narrative_state)
         posture = get_dialogue_profile(tl0)
         seeds_block = format_seeds_for_prompt(pool0, cid)
+        runtime_block = build_channel_runtime_constraint_block(char, session, cid)
         system = build_system_prompt(
             char,
             beat_title,
@@ -566,9 +661,14 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
             character_knowledge_block=knowledge_fmt,
             storyline_arc_open=storyline_arc_is_open(session),
             plot_commitments_block=commitments_block,
+            channel_dialogue_excerpt=channel_tail,
+            channel_runtime_block=runtime_block,
         )
         user = build_user_prompt(text)
-        raw = call_deepseek_chat(system, user, timeout=60.0, max_tokens=900)
+        _te, _mt = effective_llm_max_tokens_and_temperature("dialogue")
+        raw = call_deepseek_chat_with_creator_constraints(
+            system, user, session, timeout=60.0, max_tokens=_mt, temperature=_te
+        )
         parsed = parse_llm_json(raw) if raw else None
         if isinstance(parsed, dict) and parsed.get("reply"):
             reply = str(parsed.get("reply", "")).strip()
@@ -582,10 +682,11 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
             if not isinstance(session.narrative_state, dict):
                 session.narrative_state = {}
             ns = session.narrative_state
+            row_rt = ensure_runtime_character_row(session, cid)
             for k in ("character_mood", "character_stance"):
                 v = parsed.get(k)
                 if isinstance(v, str) and v.strip():
-                    ns[k] = v.strip()[:200]
+                    row_rt[k] = v.strip()[:200]
             hint = parsed.get("inner_monologue_hint") or parsed.get("trust_narrative_hint")
             if isinstance(hint, str) and hint.strip():
                 seeds = ns.setdefault("pending_seeds", [])
@@ -619,7 +720,8 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
         trusted = session.audience_trusted
         cc_inline = commitments_block.replace("\n", " ").strip()[:500] if commitments_block else ""
         reply = build_character_reply(
-            char, bool(trusted), text, trust_level=int(st["trust_level"]), channel_commitments=cc_inline
+            char, bool(trusted), text, trust_level=int(st["trust_level"]), channel_commitments=cc_inline,
+            channel_interaction_mode=effective_channel_interaction_mode(char, session, cid),
         )
         trust_adjust = "increase" if d_trust > 0 else ("decrease" if d_trust < 0 else "neutral")
 
@@ -680,16 +782,25 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
                 if isinstance(br, dict):
                     storyline = f"活跃支线：{br.get('name', '')} — {str(br.get('direction', ''))[:100]}"
             knowledge_evt = format_character_knowledge_for_prompt(session, cid)
+            round_excerpt = (
+                "\n[本轮信道]\n观众："
+                + (text or "").strip()[:400]
+                + "\n角色："
+                + (reply or "").strip()[:520]
+            )
+            seed_channel_excerpt = (channel_tail + round_excerpt).strip()[:2800]
             ev = call_mature_seed_event_narrative(
                 char_name=str(char.get("name", "角色")),
                 persona=str(char.get("persona", "")),
                 ready=ready,
                 trust_level=trust_level_from_state(st_plot),
-                character_mood=str(ns.get("character_mood") or "")[:80],
+                character_mood=character_runtime_mood_for_prompt(session, cid),
                 knowledge_block=knowledge_evt,
                 beat_title=beat_title,
                 scene_snippet=scene_text,
                 storyline=storyline,
+                channel_dialogue_excerpt=seed_channel_excerpt,
+                session=session,
             )
             if isinstance(ev, dict) and (str(ev.get("narrative") or "").strip() or str(ev.get("event") or "").strip()):
                 ns["seed_event_sig"] = sig
@@ -725,12 +836,40 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
     except (TypeError, ValueError):
         _ci = 0
     _ci = max(0, _ci)
-    session.transcript.append(
-        {"role": "audience", "content": text.strip(), "beat_index": _bi, "chunk_index": _ci}
-    )
-    session.transcript.append(
-        {"role": "character", "content": reply, "beat_index": _bi, "chunk_index": _ci}
-    )
+    _coff: int | None = None
+    if viewport_char_offset is not None:
+        try:
+            _coff = max(0, int(viewport_char_offset))
+        except (TypeError, ValueError):
+            _coff = None
+    resync_channel_turn_seq_from_transcript(session)
+    session.channel_turn_seq = int(getattr(session, "channel_turn_seq", 0) or 0) + 1
+    turn_id = int(session.channel_turn_seq)
+    aud_entry: dict[str, Any] = {
+        "role": "audience",
+        "content": text.strip(),
+        "beat_index": _bi,
+        "chunk_index": _ci,
+        "character_id": cid,
+        "turn_id": turn_id,
+    }
+    ch_entry: dict[str, Any] = {
+        "role": "character",
+        "content": reply,
+        "beat_index": _bi,
+        "chunk_index": _ci,
+        "character_id": cid,
+        "turn_id": turn_id,
+    }
+    if _coff is not None:
+        aud_entry["chunk_char_offset"] = _coff
+        ch_entry["chunk_char_offset"] = _coff
+    anchor_clean = sanitize_read_context_anchor(read_context_anchor)
+    if anchor_clean:
+        aud_entry["read_context_anchor"] = anchor_clean
+        ch_entry["read_context_anchor"] = anchor_clean
+    session.transcript.append(aud_entry)
+    session.transcript.append(ch_entry)
     session.last_engine = engine
 
     st_end = ensure_trust_state(session, cid, char)
@@ -782,7 +921,7 @@ def process_message(session: Session, text: str, viewport_chunk_index: int | Non
 
 
 def on_session_beat_advanced(session: Session) -> str | None:
-    """推进场次后：信任延迟验证 + 角色认知状态（knowledge_state）结算。"""
+    """阅读位置前进后：信任延迟验证 + 角色认知状态（knowledge_state）结算。"""
     from app.seed_pool import ferment_seeds
     from app.trust_state import resolve_trust_on_beat_advance
 

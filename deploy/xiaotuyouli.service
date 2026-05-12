@@ -1,0 +1,32 @@
+# 替换服务器上的：/etc/systemd/system/xiaotuyouli.service
+# 修改后执行：sudo systemctl daemon-reload && sudo systemctl restart xiaotuyouli
+#
+# 假设：代码在 /home/lucian/projects/xiaotuyouli/（原 Django 的 book_jifen 已不用）
+# 虚拟环境：/home/lucian/projects/xiaotuyouli/venv/
+# 环境变量：沿用 /etc/xiaotuyouli/xiaotuyouli.env（请写入 DEEPSEEK_API_KEY= 等，去掉 Django 专用项）
+# 端口：8765（与 deploy/xiaotuyouli.cloud.nginx.conf 中 proxy_pass 一致）
+
+[Unit]
+Description=Gunicorn + FastAPI (xiaotuyouli / lingxi demo)
+After=network.target
+
+[Service]
+Type=simple
+User=lucian
+Group=lucian
+WorkingDirectory=/home/lucian/projects/xiaotuyouli
+EnvironmentFile=/etc/xiaotuyouli/xiaotuyouli.env
+ExecStart=/home/lucian/projects/xiaotuyouli/venv/bin/gunicorn app.main:app \
+  -k uvicorn.workers.UvicornWorker \
+  -w 2 \
+  -b 127.0.0.1:8765 \
+  --timeout 300 \
+  --access-logfile - \
+  --error-logfile -
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

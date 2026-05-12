@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "script_sha256": "9473cda6dcb0444a2a5bb176a79d92ebbbe66d4825984d0d26bfd14e489cb0d5",
+  "narrative_tree": {
+    "tree": {
+      "id": "root",
+      "label": "林微追寻苏念失踪真相",
+      "beat_index": null,
+      "kind": "root",
+      "children": [
+        {
+          "id": "beat_0",
+          "label": "林微回忆苏念失踪，被警方询问",
+          "beat_index": null,
+          "kind": "beat",
+          "children": [
+            {
+              "id": "beat_0_1",
+              "label": "林微犹豫是否说出真相",
+              "beat_index": null,
+              "kind": "beat",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "beat_1",
+          "label": "林微透露苏念去过地下室和笔记本",
+          "beat_index": null,
+          "kind": "beat",
+          "children": [
+            {
+              "id": "beat_1_1",
+              "label": "林微内心自责胆小",
+              "beat_index": null,
+              "kind": "beat",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "beat_2",
+          "label": "林微打开储物柜发现笔记本和照片",
+          "beat_index": null,
+          "kind": "beat",
+          "children": [
+            {
+              "id": "beat_2_1",
+              "label": "林微得知张教授秘密实验",
+              "beat_index": null,
+              "kind": "beat",
+              "children": []
+            },
+            {
+              "id": "beat_2_2",
+              "label": "林微陷入恐惧与抉择",
+              "beat_index": null,
+              "kind": "beat",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "beat_3",
+          "label": "张教授出现，林微面临交出笔记本或反抗",
+          "beat_index": null,
+          "kind": "beat",
+          "children": [
+            {
+              "id": "branch_trusted",
+              "label": "林微选择反抗，拒绝交出笔记本",
+              "beat_index": null,
+              "kind": "branch",
+              "children": [
+                {
+                  "id": "outcome_trusted",
+                  "label": "林微逃跑，陈默出现报警，张教授被捕，苏念获救",
+                  "beat_index": null,
+                  "kind": "outcome",
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "branch_not_trusted",
+              "label": "林微选择交出笔记本（假设分支）",
+              "beat_index": null,
+              "kind": "branch",
+              "children": [
+                {
+                  "id": "outcome_not_trusted",
+                  "label": "证据被销毁，苏念失踪成谜，林微陷入危险",
+                  "beat_index": null,
+                  "kind": "outcome",
+                  "children": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "beat_4",
+          "label": "林微成功获救，苏念归来",
+          "beat_index": null,
+          "kind": "beat",
+          "children": [
+            {
+              "id": "beat_4_1",
+              "label": "林微克服恐惧，友谊加深",
+              "beat_index": null,
+              "kind": "beat",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "beat_5",
+          "label": "结局：真相大白，三人成为好友",
+          "beat_index": null,
+          "kind": "outcome",
+          "children": []
+        }
+      ]
+    },
+    "branch_points": [
+      {
+        "id": "bp1",
+        "after_beat_index": 0,
+        "title": "林微面对张教授的威胁",
+        "description": "在第四场，张教授发现林微持有笔记本，林微必须在交出笔记本与拒绝之间做出选择，这决定了证据是否被销毁以及苏念的命运。",
+        "branches": [
+          {
+            "key": "trusted",
+            "label": "林微拒绝交出笔记本，选择反抗"
+          },
+          {
+            "key": "not_trusted",
+            "label": "林微交出笔记本，屈服于威胁"
+          }
+        ]
+      }
+    ],
+    "dynamic_branches": []
+  },
+  "narrative_tree_meta": {
+    "source": "deepseek",
+    "note": null
+  }
+}

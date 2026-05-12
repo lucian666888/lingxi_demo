@@ -2,13 +2,144 @@ from __future__ import annotations
 
 import json
 import re
+import time
+import traceback
+import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
 
-from app.deepseek_settings_store import get_api_base, get_api_key, get_model
+from app.deepseek_settings_store import (
+    effective_llm_max_tokens_and_temperature,
+    get_api_base,
+    get_api_key,
+    get_model,
+)
 from app.trust_levels import clamp_trust_level
 from app.trust_narrative_tone import build_trust_level_narrative_block
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_API_USING_DIR = _PROJECT_ROOT / "api_using"
+_LOG_RESPONSE_MAX_CHARS = 120_000
+
+
+def _api_using_dir() -> Path:
+    _API_USING_DIR.mkdir(parents=True, exist_ok=True)
+    return _API_USING_DIR
+
+
+def _stack_summary_for_log() -> str:
+    frames = traceback.extract_stack()[:-1]
+    lines: list[str] = []
+    for f in frames[-12:]:
+        lines.append(f"  {f.filename}:{f.lineno} in {f.name}")
+    return "\n".join(lines) if lines else "  (empty)"
+
+
+def write_api_using_bendi(
+    category: str,
+    summary: str,
+    *,
+    detail: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> Path | None:
+    """
+    纯服务端本地逻辑（读盘、启发式、缓存命中等），写入 api_using/bendi_api_*.txt。
+    与 deepseek_api_*.txt 并列，便于区分「未发大模型 HTTP」与「已调用 DeepSeek」。
+    """
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    log_name = f"bendi_api_{stamp}_{uuid.uuid4().hex[:8]}.txt"
+    log_path = _api_using_dir() / log_name
+    lines: list[str] = [
+        "=== bendi（本地）· 无 DeepSeek HTTP ===",
+        f"类别: {category}",
+        f"时间(本地): {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}",
+        "",
+        "摘要:",
+        f"  {summary}",
+    ]
+    if detail:
+        lines.extend(["", "详情:", "  " + detail.replace("\n", "\n  ")])
+    if extra:
+        try:
+            lines.extend(["", "附加 JSON:", json.dumps(extra, ensure_ascii=False, indent=2)])
+        except (TypeError, ValueError):
+            lines.extend(["", "附加:", str(extra)[:4000]])
+    lines.extend(["", "--- 调用栈（最近若干帧）---", _stack_summary_for_log(), ""])
+    try:
+        log_path.write_text("\n".join(lines), encoding="utf-8")
+        return log_path
+    except OSError:
+        return None
+
+
+def _write_deepseek_api_call_txt(
+    *,
+    url: str,
+    model: str,
+    payload_for_json: dict[str, Any],
+    headers_safe: dict[str, str],
+    timeout: float,
+    elapsed_sec: float,
+    status_code: int | None,
+    ok: bool,
+    error_summary: str | None,
+    response_json_preview: str | None,
+    assistant_content: str | None,
+    log_path: Path,
+) -> None:
+    lines: list[str] = [
+        "=== deepseek_remote · DeepSeek 兼容 API 调用记录（已发 HTTP）===",
+        f"时间(本地): {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}",
+        f"耗时: {elapsed_sec:.3f}s",
+        "",
+        "--- 调用栈（最近若干帧，自下而上为调用方向）---",
+        _stack_summary_for_log(),
+        "",
+        "--- HTTP ---",
+        f"方法: POST",
+        f"URL: {url}",
+        "请求头（密钥已脱敏）:",
+        *[f"  {k}: {v}" for k, v in headers_safe.items()],
+        "",
+        "请求体 JSON 字段说明:",
+        "  model, messages[{role, content}], temperature, max_tokens",
+        "完整请求体（与 httpx post 的 json= 参数一致，不含 Authorization）:",
+        json.dumps(payload_for_json, ensure_ascii=False, indent=2),
+        "",
+        f"httpx.Client(timeout={timeout})  # 秒",
+        "",
+        "--- 响应 ---",
+        f"HTTP 状态码: {status_code if status_code is not None else '（未收到/异常前）'}",
+        f"成功解析出 assistant 正文: {ok}",
+    ]
+    if error_summary:
+        lines.extend(["", "错误摘要:", f"  {error_summary}"])
+    if response_json_preview:
+        lines.extend(
+            [
+                "",
+                "响应 JSON 摘录（可能截断）:",
+                response_json_preview
+                if len(response_json_preview) <= _LOG_RESPONSE_MAX_CHARS
+                else response_json_preview[:_LOG_RESPONSE_MAX_CHARS] + "\n…（截断）",
+            ]
+        )
+    if assistant_content is not None:
+        ac = assistant_content
+        lines.extend(
+            [
+                "",
+                "--- assistant 消息 content（模型输出正文）---",
+                ac if len(ac) <= _LOG_RESPONSE_MAX_CHARS else ac[:_LOG_RESPONSE_MAX_CHARS] + "\n…（截断）",
+            ]
+        )
+    lines.append("")
+    try:
+        log_path.write_text("\n".join(lines), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def deepseek_configured() -> bool:
@@ -40,12 +171,16 @@ def build_system_prompt(
     character_knowledge_block: str = "",
     storyline_arc_open: bool = True,
     plot_commitments_block: str = "",
+    channel_dialogue_excerpt: str = "",
+    channel_runtime_block: str = "",
 ) -> str:
     """提示词工程：全知叙事层 + 角色有限认知 + 输出契约。"""
     name = char.get("name", "角色")
     persona = char.get("persona", "").strip()
     boundary = char.get("boundary_notes", "").strip()
     accumulated_story = (accumulated_story or "").strip() or "（尚无已公开剧情，仅知你此刻处境。）"
+    crb = (channel_runtime_block or "").strip()
+    crb_block = ("\n" + crb + "\n") if crb else ""
     mem = (local_memory or char.get("local_memory") or "").strip()
     mem_block = ""
     if mem:
@@ -89,6 +224,16 @@ def build_system_prompt(
 
     pcb = (plot_commitments_block or "").strip()
     commitments_block = f"\n{pcb}\n" if pcb else ""
+
+    cde = (channel_dialogue_excerpt or "").strip()
+    channel_block = ""
+    if cde:
+        channel_block = (
+            "\n## 【本线·最近信道对话（仅观众 ⟷ 当前接通角色；不含其他角色的私信）】\n"
+            + cde
+            + "\n⚠️ 此段仅含你与观众的来往摘要；**不得**据此推断其他角色在信道里说过什么。"
+            "与「已亲历剧情」冲突时，以**本轮观众原话**与常识为准衔接，不必把上文逐字复述进 reply。\n"
+        )
 
     peak_trust_block = ""
     if tl == 5:
@@ -136,9 +281,9 @@ def build_system_prompt(
 
     return f"""你是交互叙事作品中的角色「{name}」，正在与一位「观众」通过神秘信道对话。
 【人设】{persona}
-【身份/礼法/常识边界】{boundary}{mem_block}{bible_block}{ck_block}【你已亲历且可引用的剧情（按时间顺序；公开叙事）】
+【身份/礼法/常识边界】{boundary}{mem_block}{crb_block}{bible_block}{ck_block}【你已亲历且可引用的剧情（按时间顺序；公开叙事）】
 {accumulated_story}
-{commitments_block}{trust_block}{peak_trust_block}{posture_block}{seeds_block}{arc_block}
+{channel_block}{commitments_block}{trust_block}{peak_trust_block}{posture_block}{seeds_block}{arc_block}
 【当前场次标题】{beat_title}
 
 硬性规则（必须遵守）：
@@ -209,9 +354,10 @@ def call_deepseek_chat(
     key, _src = get_api_key()
     if not key:
         return None
+    model = _model()
     url = f"{_base_url()}/v1/chat/completions"
     payload: dict[str, Any] = {
-        "model": _model(),
+        "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -220,18 +366,121 @@ def call_deepseek_chat(
         "max_tokens": max_tokens,
     }
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    headers_safe = {**headers, "Authorization": "Bearer <redacted>"}
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    log_name = f"deepseek_api_{stamp}_{uuid.uuid4().hex[:8]}.txt"
+    log_path = _api_using_dir() / log_name
+
+    t0 = time.perf_counter()
+    status_code: int | None = None
+    error_summary: str | None = None
+    response_preview: str | None = None
+    assistant_content: str | None = None
+    ok_parse = False
+
     try:
         with httpx.Client(timeout=timeout) as client:
             r = client.post(url, headers=headers, json=payload)
+            status_code = r.status_code
             r.raise_for_status()
             data = r.json()
+        try:
+            response_preview = json.dumps(data, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            response_preview = str(data)[:8000]
         choices = data.get("choices") or []
         if not choices:
+            error_summary = "响应 JSON 中 choices 为空"
+            _write_deepseek_api_call_txt(
+                url=url,
+                model=model,
+                payload_for_json=payload,
+                headers_safe=headers_safe,
+                timeout=timeout,
+                elapsed_sec=time.perf_counter() - t0,
+                status_code=status_code,
+                ok=False,
+                error_summary=error_summary,
+                response_json_preview=response_preview,
+                assistant_content=None,
+                log_path=log_path,
+            )
             return None
         msg = choices[0].get("message") or {}
-        return (msg.get("content") or "").strip() or None
-    except Exception:
+        assistant_content = (msg.get("content") or "").strip() or None
+        ok_parse = bool(assistant_content)
+        if not ok_parse:
+            error_summary = "choices[0].message.content 为空"
+        _write_deepseek_api_call_txt(
+            url=url,
+            model=model,
+            payload_for_json=payload,
+            headers_safe=headers_safe,
+            timeout=timeout,
+            elapsed_sec=time.perf_counter() - t0,
+            status_code=status_code,
+            ok=ok_parse,
+            error_summary=error_summary,
+            response_json_preview=response_preview,
+            assistant_content=assistant_content,
+            log_path=log_path,
+        )
+        return assistant_content
+    except httpx.HTTPStatusError as e:
+        status_code = e.response.status_code if e.response is not None else status_code
+        try:
+            tb = e.response.text if e.response is not None else ""
+            error_summary = f"HTTPStatusError {status_code}: {str(e)[:500]}"
+            response_preview = (tb[:8000] + ("…" if len(tb) > 8000 else "")) if tb else None
+        except Exception:
+            error_summary = f"HTTPStatusError: {e}"
+        _write_deepseek_api_call_txt(
+            url=url,
+            model=model,
+            payload_for_json=payload,
+            headers_safe=headers_safe,
+            timeout=timeout,
+            elapsed_sec=time.perf_counter() - t0,
+            status_code=status_code,
+            ok=False,
+            error_summary=error_summary,
+            response_json_preview=response_preview,
+            assistant_content=None,
+            log_path=log_path,
+        )
         return None
+    except Exception as e:
+        error_summary = f"{type(e).__name__}: {e}"
+        _write_deepseek_api_call_txt(
+            url=url,
+            model=model,
+            payload_for_json=payload,
+            headers_safe=headers_safe,
+            timeout=timeout,
+            elapsed_sec=time.perf_counter() - t0,
+            status_code=status_code,
+            ok=False,
+            error_summary=error_summary,
+            response_json_preview=response_preview,
+            assistant_content=None,
+            log_path=log_path,
+        )
+        return None
+
+
+def call_deepseek_chat_with_creator_constraints(
+    system: str,
+    user: str,
+    session: Any | None = None,
+    timeout: float = 60.0,
+    *,
+    max_tokens: int = 700,
+    temperature: float = 0.55,
+) -> str | None:
+    from app.generation_prompts import merge_system_with_creator_prompts
+
+    merged = merge_system_with_creator_prompts(system, session)
+    return call_deepseek_chat(merged, user, timeout=timeout, max_tokens=max_tokens, temperature=temperature)
 
 
 def apply_trust_adjust(current: bool | None, adjust: str | None) -> bool:
@@ -270,10 +519,17 @@ def build_mature_seed_event_messages(
     beat_title: str,
     scene_snippet: str,
     storyline: str,
+    channel_dialogue_excerpt: str = "",
 ) -> tuple[str, str]:
     kb = (knowledge_block or "").strip() or "（无额外结构化已知项）"
     scene = (scene_snippet or "").strip()[:900]
     line = (storyline or "").strip()[:400]
+    ch_ex = (channel_dialogue_excerpt or "").strip()
+    ch_block = (
+        f"\n## 观众与角色最近对话（承接行动动机；非成稿）\n{ch_ex[:1600]}\n"
+        if ch_ex
+        else ""
+    )
     system = """你是交互叙事的「剧情推力」书写器：根据已成熟的内心种子，写一段**角色真正做出行动**的叙事。
 硬性要求：
 1. 必须落实为**具体行动**（走动、推门、打电话、翻找等），不是纯犹豫。
@@ -298,7 +554,7 @@ def build_mature_seed_event_messages(
 标题：{beat_title}
 正文摘录：
 {scene}
-
+{ch_block}
 ## 当前故事线（系统标注）
 {line or "主线（默认）"}
 
@@ -319,6 +575,8 @@ def call_mature_seed_event_narrative(
     beat_title: str,
     scene_snippet: str,
     storyline: str,
+    channel_dialogue_excerpt: str = "",
+    session: Any | None = None,
 ) -> dict[str, Any] | None:
     if not ready:
         return None
@@ -333,8 +591,12 @@ def call_mature_seed_event_narrative(
         beat_title=beat_title,
         scene_snippet=scene_snippet,
         storyline=storyline,
+        channel_dialogue_excerpt=channel_dialogue_excerpt,
     )
-    raw = call_deepseek_chat(system, user, max_tokens=520, temperature=0.45)
+    _te, _mt = effective_llm_max_tokens_and_temperature("dialogue", budget_max_tokens=520)
+    raw = call_deepseek_chat_with_creator_constraints(
+        system, user, session, max_tokens=_mt, temperature=_te
+    )
     parsed = parse_llm_json(raw) if raw else None
     if not isinstance(parsed, dict):
         return None

@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from app.llm_deepseek import call_deepseek_chat, deepseek_configured, parse_llm_json
+from app.deepseek_settings_store import effective_llm_max_tokens_and_temperature
+from app.llm_deepseek import call_deepseek_chat_with_creator_constraints, deepseek_configured, parse_llm_json
 
 
 def empty_character_knowledge() -> dict[str, Any]:
@@ -75,6 +76,7 @@ def format_character_knowledge_for_prompt(session: Any, character_id: str) -> st
     """桶2+3：格式化为系统提示中的「角色当前认知边界」。"""
     row = ensure_character_knowledge(session, character_id)
     lines = [
+        "- 视角：下列仅整理「本角色」在剧情内可合理持有的信息；不得把其他角色在信道内的私密对话当作你已知晓的事实。",
         "- 已见：",
         *[f"  · {str(x).strip()}" for x in row["seen"][:24]],
         "- 已闻：",
@@ -200,12 +202,14 @@ def settle_character_knowledge_after_beat(
                 "deducible": row["deducible"][-6:],
             },
         }
-        raw = call_deepseek_chat(
+        _te, _mt = effective_llm_max_tokens_and_temperature("article_gen", budget_max_tokens=1800)
+        raw = call_deepseek_chat_with_creator_constraints(
             _KNOWLEDGE_SETTLE_SYSTEM,
             "请结算本场结束后角色认知更新，仅输出 JSON。\n\n" + json.dumps(payload, ensure_ascii=False),
+            session,
             timeout=90.0,
-            max_tokens=1800,
-            temperature=0.15,
+            max_tokens=_mt,
+            temperature=_te,
         )
         parsed = parse_llm_json(raw) if raw else None
         if isinstance(parsed, dict):

@@ -9,8 +9,10 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+from app.deepseek_settings_store import effective_llm_max_tokens_and_temperature
 from app.llm_deepseek import call_deepseek_chat, deepseek_configured, parse_llm_json
 from app.parser import Beat
+from app.upload_storage import _script_sha256
 
 # 单次 API 发送「整部剧本」的体量上限（字符）；超出则按场次分多块，模型逐块阅读后再合并
 FULL_SINGLE_CALL_CHARS = 100_000
@@ -19,7 +21,7 @@ CHUNK_BUDGET_MAX = 70_000
 MAX_CHUNK_CALLS = 18
 
 _INFER_SYSTEM = """你是剧本分析助手，只做结构化提取，不续写、不改写剧情正文。
-你必须基于用户给出的剧本文本（可能是整部）识别适合作为「暂停时观众私信对象」的角色：在剧中有明确身份或立场、可被想象为正在读信的人。
+你必须基于用户给出的剧本文本（可能是整部）识别适合作为「观众在信道私信对象」的角色：在剧中有明确身份或立场、可被想象为正在读信的人。
 输出必须是单个 JSON 对象（不要 Markdown 代码块，不要其它说明文字），结构如下：
 {
   "characters": [
@@ -27,7 +29,7 @@ _INFER_SYSTEM = """你是剧本分析助手，只做结构化提取，不续写�
       "id": "拉丁小写标识，如 cui_yuan",
       "name": "中文称呼",
       "role": "主角|配角|君主|叙述者等",
-      "persona": "一句话：性格与说话方式",
+      "persona": "仅据小说正文可支撑的一句话：气质、内在矛盾与典型说话方式（不写剧情流水账、不罗列场次）",
       "boundary_notes": "观众与其对话时，该角色不应轻易做的事（结合身份与剧情）",
       "keywords_trust": ["可选", "若干"],
       "keywords_distrust": ["可选"],
@@ -48,7 +50,7 @@ _INFER_SYSTEM = """你是剧本分析助手，只做结构化提取，不续写�
 """
 
 _PARTIAL_SYSTEM = """你是剧本角色抽取助手。用户会给你**同一部长剧本中的一个连续片段**（按顺序的第 i 部分）。
-请你**完整阅读该片段**，列出其中出现的、适合作为「观众暂停时可私信对象」的角色（有对白或明确在场、可被想象为读信的人）。
+请你**完整阅读该片段**，列出其中出现的、适合作为「观众可在信道私信」的角色（有对白或明确在场、可被想象为读信的人）。
 输出**单个 JSON**（不要 Markdown）：{"candidates":[{"name":"仅姓氏+名或常用称呼，不要动作描写","role_hint":"一句话定位"}]}
 若无合适人选则 candidates 为空数组。只输出 JSON。name 字段禁止出现「当时」「咬了」「沉默」等叙事用语。"""
 
@@ -60,7 +62,7 @@ _MERGE_SYSTEM = """你是剧本角色统筹助手。用户会给你同一剧本�
       "id": "拉丁小写标识",
       "name": "中文称呼",
       "role": "主角|配角等",
-      "persona": "性格与说话方式",
+      "persona": "仅据小说正文可支撑的气质、矛盾与说话方式（不作剧情复述列举）",
       "boundary_notes": "观众对话时不应强迫其做的事",
       "keywords_trust": [],
       "keywords_distrust": [],
@@ -81,7 +83,7 @@ _NAME_FIELD_USER_REMINDER = (
 )
 
 _BRIDGE_ADJUDICATOR_SYSTEM = """你是剧本「接通对象」裁定助手。用户会给你一段剧本文摘，以及若干候选对象（每条有 id 与 name）。
-请**只依据剧本**判断：其中哪些 name 表示**适合观众暂停时私信的对象**——包括
+请**只依据剧本**判断：其中哪些 name 表示**适合观众在信道私信的对象**——包括
 - 剧中人物的真实姓名或稳定称呼；
 - 无全名也可指认的职业/机构角色（如警方、医生、班长、张教授）。
 
@@ -249,6 +251,7 @@ def _deepseek_batch_normalize_display_names(
     payload = [{"id": str(c.get("id") or ""), "name": str(c.get("name") or "")} for c in chars if c.get("id")]
     if len(payload) != len(chars):
         return None
+    _te, _mt = effective_llm_max_tokens_and_temperature("article_gen", budget_max_tokens=1200)
     raw = call_deepseek_chat(
         _DEEPSEEK_DISPLAY_NAME_BATCH_SYSTEM,
         "请根据剧本摘录，为下列每个 id 裁定规范的界面展示称呼，并输出 JSON names 数组。\n\n【剧本摘录】\n"
@@ -256,8 +259,8 @@ def _deepseek_batch_normalize_display_names(
         + "\n\n【当前 id 与暂定 name】\n"
         + json.dumps(payload, ensure_ascii=False),
         timeout=120.0,
-        max_tokens=1200,
-        temperature=0.1,
+        max_tokens=_mt,
+        temperature=_te,
     )
     parsed = parse_llm_json(raw) if raw else None
     if not isinstance(parsed, dict):
@@ -352,6 +355,7 @@ def _deepseek_adjudicate_bridge_targets(
         payload.append({"id": rid, "name": nm})
     if not payload:
         return None
+    _te, _mt = effective_llm_max_tokens_and_temperature("article_gen", budget_max_tokens=900)
     raw = call_deepseek_chat(
         _BRIDGE_ADJUDICATOR_SYSTEM,
         "【剧本摘录】\n"
@@ -359,8 +363,8 @@ def _deepseek_adjudicate_bridge_targets(
         + "\n\n【候选 id 与 name】\n"
         + json.dumps(payload, ensure_ascii=False),
         timeout=90.0,
-        max_tokens=900,
-        temperature=0.1,
+        max_tokens=_mt,
+        temperature=_te,
     )
     if not raw:
         logger.warning("bridge_character_adjudication: DeepSeek 无返回（密钥/网络/超时），沿用候选列表")
@@ -390,6 +394,44 @@ def _deepseek_adjudicate_bridge_targets(
     return out if out else None
 
 
+def _bridge_targets_order_from_disk_cache(
+    script_text: str, chars0: list[dict[str, Any]], meta: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """
+    characters.json 已写入 bridge_keep_ids + bridge_adj_script_sha256 且与当前剧本、角色 id 集合一致时，
+    跳过接通对象裁定 API，仅按缓存顺序重排（新建/删故事线、切换线加载磁盘时避免重复计费）。
+    """
+    keep_cached = meta.get("bridge_keep_ids")
+    sha_cached = meta.get("bridge_adj_script_sha256")
+    if not isinstance(keep_cached, list) or not keep_cached:
+        return None
+    if not isinstance(sha_cached, str) or not sha_cached.strip():
+        return None
+    cur_sha = _script_sha256(script_text)
+    if sha_cached != cur_sha:
+        return None
+    by_id: dict[str, dict[str, Any]] = {}
+    for c in chars0:
+        if not isinstance(c, dict):
+            continue
+        rid = str(c.get("id") or "").strip()
+        if rid:
+            by_id[rid] = c
+    ids_chars = set(by_id.keys())
+    ids_cached = {str(x).strip() for x in keep_cached if str(x).strip()}
+    if ids_chars != ids_cached:
+        return None
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in keep_cached:
+        rid = str(item).strip()
+        if not rid or rid in seen or rid not in by_id:
+            continue
+        seen.add(rid)
+        out.append(copy.deepcopy(by_id[rid]))
+    return out if out else None
+
+
 def _maybe_adjudicate_bridge_targets_with_llm(
     script_text: str, chars: list[dict[str, Any]], meta: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
@@ -404,6 +446,22 @@ def _maybe_adjudicate_bridge_targets_with_llm(
         return chars0
     if len(chars0) == 1 and str(chars0[0].get("id") or "") == "narrator":
         return chars0
+    meta_mut = meta if meta is not None else {}
+    cached_order = _bridge_targets_order_from_disk_cache(script_text, chars0, meta_mut)
+    if cached_order is not None:
+        from app.llm_deepseek import write_api_using_bendi
+
+        write_api_using_bendi(
+            "bridge_adjudicate_cache",
+            "接通对象裁定命中本地缓存（bridge_keep_ids + 剧本 SHA），未向 DeepSeek 发送 HTTP。",
+            detail="按 characters.json / character_inference 中已保存的 keep 顺序重排接通列表。",
+            extra={
+                "candidate_count": len(chars0),
+                "keep_ids": [str(c.get("id") or "") for c in cached_order],
+                "script_sha256": _script_sha256(script_text),
+            },
+        )
+        return cached_order
     adj = _deepseek_adjudicate_bridge_targets(script_text, chars0)
     if not adj:
         return chars0
@@ -413,6 +471,8 @@ def _maybe_adjudicate_bridge_targets_with_llm(
     if meta is not None:
         n0 = str(meta.get("note") or "").strip()
         meta["note"] = (n0 + "；" if n0 else "") + "接通对象已由模型二次裁定（仅保留适合私信的人物或职业角色）。"
+        meta["bridge_keep_ids"] = [str(c.get("id") or "").strip() for c in adj if c.get("id")]
+        meta["bridge_adj_script_sha256"] = _script_sha256(script_text)
     d0 = str(meta.get("default_character_id") or "").strip() if meta is not None else ""
     kept_ids = {str(c.get("id") or "") for c in adj}
     if meta is not None and d0 and d0 not in kept_ids:
@@ -697,12 +757,13 @@ def _deepseek_infer_chars(
     bt = beats or []
 
     if len(text) <= FULL_SINGLE_CALL_CHARS:
+        _te, _mt = effective_llm_max_tokens_and_temperature("article_gen", budget_max_tokens=4500)
         raw = call_deepseek_chat(
             _INFER_SYSTEM,
             f"以下为**完整剧本文本**（共约 {len(text)} 字）。请先通读全文，再输出 JSON：\n\n{text}{_NAME_FIELD_USER_REMINDER}",
             timeout=240.0,
-            max_tokens=4500,
-            temperature=0.22,
+            max_tokens=_mt,
+            temperature=_te,
         )
         parsed = parse_llm_json(raw) if raw else None
         if isinstance(parsed, dict):
@@ -728,12 +789,13 @@ def _deepseek_infer_chars(
     use = chunks[:MAX_CHUNK_CALLS]
     partials: list[str] = []
     for i, ch in enumerate(use):
+        _te, _mt = effective_llm_max_tokens_and_temperature("article_gen", budget_max_tokens=2400)
         raw_p = call_deepseek_chat(
             _PARTIAL_SYSTEM,
             f"（整部剧本的第 {i + 1}/{len(use)} 部分，约 {len(ch)} 字符）\n\n{ch}{_NAME_FIELD_USER_REMINDER}",
             timeout=180.0,
-            max_tokens=2400,
-            temperature=0.2,
+            max_tokens=_mt,
+            temperature=_te,
         )
         partials.append(raw_p or "{}")
 
@@ -746,7 +808,8 @@ def _deepseek_infer_chars(
         + (f"末尾摘录：\n{tail}\n" if tail else "")
         + _NAME_FIELD_USER_REMINDER
     )
-    raw_m = call_deepseek_chat(_MERGE_SYSTEM, merge_user, timeout=240.0, max_tokens=4800, temperature=0.2)
+    _te_m, _mt_m = effective_llm_max_tokens_and_temperature("article_gen", budget_max_tokens=4800)
+    raw_m = call_deepseek_chat(_MERGE_SYSTEM, merge_user, timeout=240.0, max_tokens=_mt_m, temperature=_te_m)
     parsed_m = parse_llm_json(raw_m) if raw_m else None
     if isinstance(parsed_m, dict):
         raw_chars = parsed_m.get("characters")

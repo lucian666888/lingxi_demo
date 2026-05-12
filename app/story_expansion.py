@@ -8,8 +8,9 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from app.deepseek_settings_store import effective_llm_max_tokens_and_temperature
 from app.knowledge_state import build_story_bible_excerpt
-from app.llm_deepseek import call_deepseek_chat, deepseek_configured, parse_llm_json
+from app.llm_deepseek import call_deepseek_chat_with_creator_constraints, deepseek_configured, parse_llm_json
 from app.narrative_engine import render_beat_body
 from app.parser import Beat
 from app.session_store import get_char_dict
@@ -113,12 +114,14 @@ def run_story_expand(session: Any, *, mode: str) -> dict[str, Any]:
         f"【信任刻度】{trust_line}；VARIANT 综合位 audience_trusted = {session.audience_trusted}\n\n"
         "请严格按系统规则输出 JSON。"
     )
-    raw = call_deepseek_chat(
+    _te, _mt = effective_llm_max_tokens_and_temperature("article_gen", budget_max_tokens=3200)
+    raw = call_deepseek_chat_with_creator_constraints(
         _STORY_EXPAND_SYSTEM,
         user,
+        session,
         timeout=120.0,
-        max_tokens=3200,
-        temperature=0.38,
+        max_tokens=_mt,
+        temperature=_te,
     )
     parsed = parse_llm_json(raw) if raw else None
     if not isinstance(parsed, dict):

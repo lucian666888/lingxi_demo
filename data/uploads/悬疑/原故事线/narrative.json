@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "script_sha256": "5298ef7beebb143471b5d0c54371a94b187e8ee1f19526ba565354f06fee57a7",
+  "narrative_tree": {
+    "tree": {
+      "id": "root",
+      "label": "剧情递进",
+      "beat_index": null,
+      "kind": "root",
+      "children": [
+        {
+          "id": "beat_0",
+          "label": "正文",
+          "beat_index": null,
+          "kind": "beat",
+          "children": []
+        }
+      ]
+    },
+    "branch_points": [],
+    "dynamic_branches": []
+  },
+  "narrative_tree_meta": {
+    "source": "heuristic",
+    "note": null
+  }
+}

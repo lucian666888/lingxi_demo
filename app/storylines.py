@@ -12,6 +12,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from app.deepseek_settings_store import effective_llm_max_tokens_and_temperature
+
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DISK_FOLDER_KEY = "disk_folder"
 
@@ -20,6 +22,7 @@ FORK_NS_KEYS: tuple[str, ...] = (
     "beat_story_overlays",
     "flow_dialogue_branches",
     "knowledge_by_character",
+    "runtime_by_character",
     "creator_branches",
     "active_creator_branch_id",
     "character_mood",
@@ -73,6 +76,11 @@ def _non_baseline_catalog_rows(ns: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def has_rewrite_storylines(session: Any) -> bool:
+    """是否存在任意「改写」故事线（非原作对照）。有则不应再向「原故事线」目录覆盖写入。"""
+    return bool(_non_baseline_catalog_rows(_ensure_ns(session)))
+
+
 def _promote_baseline_row_to_catalog_front(ns: dict[str, Any]) -> bool:
     """把原作对照行移到列表最前，便于用户第一眼看到「打开原作」入口。"""
     cat = _catalog(ns)
@@ -91,6 +99,7 @@ def ensure_baseline_storyline_row(session: Any) -> None:
     """已绑定上传作品时，保证目录中有一条「原作（对照）」线，指向原故事线文件夹。"""
     from app.upload_storage import (
         ORIGINAL_STORYLINE_FOLDER,
+        ensure_original_storyline_layout,
         work_directory_from_script_rel,
     )
 
@@ -104,7 +113,13 @@ def ensure_baseline_storyline_row(session: Any) -> None:
         wd = work_directory_from_script_rel(_PROJECT_ROOT, rel_s)
     except ValueError:
         return
-    if not (wd / ORIGINAL_STORYLINE_FOLDER).is_dir():
+    orig = wd / ORIGINAL_STORYLINE_FOLDER
+    if not orig.is_dir():
+        try:
+            ensure_original_storyline_layout(_PROJECT_ROOT, rel_s)
+        except (OSError, ValueError):
+            pass
+    if not orig.is_dir():
         return
     for r in _catalog(ns):
         if isinstance(r, dict) and is_baseline_storyline_row(r):
@@ -459,6 +474,143 @@ def recover_storylines_from_workdir_if_missing(session: Any, work_dir: Path) -> 
     return True
 
 
+def _empty_line_blob_from_session(session: Any) -> dict[str, Any]:
+    """新建 vault 条目用的空线快照：不修改当前 session 顶层字段。"""
+    fork = copy.deepcopy(_default_fork_ns())
+    sid0 = ""
+    if getattr(session, "script_characters", None):
+        sc = session.script_characters
+        if isinstance(sc, list) and sc:
+            sid0 = str(sc[0].get("id") or "")
+    if not sid0:
+        sid0 = str(getattr(session, "selected_character_id", "") or "")
+    return {
+        "v": 2,
+        "merge_transcript_upto": 0,
+        "transcript": [],
+        "beat_index": 0,
+        "audience_trusted": None,
+        "selected_character_id": sid0,
+        "trust_by_character": {},
+        "trust_turn_seq": 0,
+        "trust_delayed": None,
+        "last_engine": None,
+        "narrative_tree_dynamic": [],
+        "fork_ns": fork,
+        "story_arc_meta": copy.deepcopy(_default_story_arc_meta()),
+    }
+
+
+def ingest_missing_disk_storyline_folders(session: Any, work_dir: Path) -> bool:
+    """
+    扫描作品目录下「新N故事线」物理文件夹：凡磁盘存在但 catalog 里没有对应 disk_folder 的，
+    补登记一条故事线（优先从该目录 session_state.json 宽松读出 catalog/vault；否则空模板）。
+
+    解决：manifest 或旧 snapshot 不完整时「文件夹都在，列表却缺线」。
+    """
+    from app.upload_storage import (
+        ORIGINAL_STORYLINE_FOLDER,
+        iter_storyline_disk_folder_names,
+        peek_upload_session_state_relaxed,
+    )
+
+    ns = _ensure_ns(session)
+    if not ns.get(STORYLINE_SYS_FLAG):
+        return False
+    rel_s = str(getattr(session, "upload_saved_rel_path", None) or "").strip().replace("\\", "/")
+    if not rel_s or not work_dir.is_dir():
+        return False
+
+    known_folders: set[str] = set()
+    for row in _catalog(ns):
+        if isinstance(row, dict):
+            df = str(row.get(DISK_FOLDER_KEY) or "").strip()
+            if df:
+                known_folders.add(df)
+
+    changed = False
+    vault = _vault(ns)
+
+    for folder in iter_storyline_disk_folder_names(work_dir):
+        if folder == ORIGINAL_STORYLINE_FOLDER:
+            continue
+        if folder in known_folders:
+            continue
+        if not (work_dir / folder).is_dir():
+            continue
+
+        blob: dict[str, Any] | None = None
+        lid: str | None = None
+        display_name = folder
+
+        st = peek_upload_session_state_relaxed(_PROJECT_ROOT, rel_s, storyline_folder=folder)
+        if isinstance(st, dict):
+            nsrc = st.get("narrative_state")
+            if isinstance(nsrc, dict):
+                cat_src = nsrc.get(STORYLINE_CATALOG_KEY)
+                vault_src = nsrc.get(STORYLINE_VAULT_KEY)
+                if isinstance(cat_src, list) and isinstance(vault_src, dict):
+                    for r in cat_src:
+                        if not isinstance(r, dict):
+                            continue
+                        if str(r.get(DISK_FOLDER_KEY) or "").strip() != folder:
+                            continue
+                        cand = str(r.get("id") or "").strip()
+                        if cand and isinstance(vault_src.get(cand), dict):
+                            lid = cand
+                            display_name = str(r.get("name") or folder).strip()[:80] or folder
+                            blob = copy.deepcopy(vault_src[cand])
+                            break
+                    if blob is None:
+                        aid = str(nsrc.get(ACTIVE_STORYLINE_KEY) or "").strip()
+                        if aid:
+                            for r in cat_src:
+                                if not isinstance(r, dict):
+                                    continue
+                                if str(r.get("id") or "").strip() != aid:
+                                    continue
+                                if str(r.get(DISK_FOLDER_KEY) or "").strip() == folder:
+                                    if isinstance(vault_src.get(aid), dict):
+                                        lid = aid
+                                        display_name = str(r.get("name") or folder).strip()[:80] or folder
+                                        blob = copy.deepcopy(vault_src[aid])
+                                    break
+
+        if blob is None:
+            lid = _new_line_id()
+            blob = _empty_line_blob_from_session(session)
+            display_name = folder
+        else:
+            if not lid:
+                lid = _new_line_id()
+                blob = _empty_line_blob_from_session(session)
+                display_name = folder
+            else:
+                existing_row = _catalog_row(ns, lid)
+                if existing_row is not None:
+                    ex_folder = str(existing_row.get(DISK_FOLDER_KEY) or "").strip()
+                    if ex_folder == folder:
+                        known_folders.add(folder)
+                        continue
+                    lid = _new_line_id()
+                    blob = copy.deepcopy(blob)
+
+        new_row: dict[str, Any] = {
+            "id": lid,
+            "name": display_name,
+            "created_ts": int(time.time()),
+            DISK_FOLDER_KEY: folder,
+        }
+        _catalog(ns).append(new_row)
+        vault[lid] = blob
+        known_folders.add(folder)
+        changed = True
+
+    if changed:
+        sync_storylines_manifest_session(session, work_dir)
+    return changed
+
+
 def recover_storylines_from_manifest_fallback(session: Any, work_dir: Path) -> bool:
     """
     storylines_manifest.json 里仍有各线 id / disk_folder，但内存 catalog 为空时：
@@ -558,7 +710,7 @@ def apply_storyline_folder_narrative_chars(
         session.character_inference = cm if isinstance(cm, dict) else {}
         from app.session_store import refresh_script_characters_bridge_adjudication
 
-        refresh_script_characters_bridge_adjudication(session)
+        refresh_script_characters_bridge_adjudication(session, trust_disk_bridge_order=True)
 
 
 def apply_storyline_folder_snapshot_to_session(
@@ -571,7 +723,7 @@ def apply_storyline_folder_snapshot_to_session(
     force_active_storyline_id: str | None = None,
 ) -> None:
     """
-    先载入该目录下的 script.txt（与同目录 narrative/session 指纹一致），重建场次；
+    先载入该目录下的 script.txt（与同目录 narrative/session 指纹一致），重建正文结构；
     再载入 session_state.json、narrative.json、characters.json。
     fallback_script_text：目录内尚无 script.txt 时用作品根 script.txt 兜底。
 
@@ -701,6 +853,31 @@ def try_auto_select_single_storyline(session: Any) -> bool:
     return bool(get_active_storyline_id(session))
 
 
+def try_select_baseline_or_first_storyline(session: Any) -> bool:
+    """
+    尚未选中活动线时：优先选中「原作（对照）」并从「原故事线/」子目录载入快照；
+    否则选中目录中的第一条（按原作优先、创建时间排序）。
+    用于上传后已扫入多条磁盘线、仅有一条线时由 try_auto_select_single_storyline 处理。
+    """
+    ns = _ensure_ns(session)
+    if not ns.get(STORYLINE_SYS_FLAG) or get_active_storyline_id(session):
+        return False
+    cat = [r for r in _catalog(ns) if isinstance(r, dict) and str(r.get("id") or "").strip()]
+    if not cat:
+        return False
+    cat.sort(key=lambda r: (0 if is_baseline_storyline_row(r) else 1, int(r.get("created_ts") or 0)))
+    for row in cat:
+        lid = str(row.get("id") or "").strip()
+        if not lid:
+            continue
+        try:
+            select_storyline(session, lid)
+        except ValueError:
+            continue
+        return bool(get_active_storyline_id(session))
+    return False
+
+
 def ensure_active_storyline_pick_default(session: Any) -> None:
     """已启用多线但当前未选中时，默认选中目录第一条，便于重开作品后对齐磁盘稿。"""
     ns = _ensure_ns(session)
@@ -720,7 +897,7 @@ def rehydrate_upload_saved_session_active_line_assets(
 ) -> None:
     """
     load-from-saved 在恢复 catalog/vault 之后：用当前活动线子目录的 script.txt 与 narrative/characters
-    重建场次与树，再用 vault 铺回对话与进度。避免「只恢复了列表却仍显示打开时的根/原稿」。
+    重建正文解析与树，再用 vault 铺回对话与进度。避免「只恢复了列表却仍显示打开时的根/原稿」。
     """
     from app.session_store import reload_session_script_from_text
     from app.upload_storage import read_storyline_script_text, read_uploaded_script_text
@@ -756,7 +933,7 @@ def chat_gate_message(session: Any) -> str | None:
     if get_active_storyline_id(session):
         return None
     if not _catalog(ns):
-        return "请先「新建故事线」并选中：之后你与角色的每一句对话都会作为**促变行动**记入该线，并在多场、多屏累积成这条平行故事的脉络与记录。"
+        return "请先「新建故事线」并选中：之后你与角色的每一句对话都会作为**促变行动**记入该线，并在阅读进程中累积成这条平行故事的脉络与记录。"
     return "请选择一条故事线后再对话；同一条线里跨章节的对话都会写入该线。"
 
 
@@ -784,11 +961,11 @@ def _capture_blob(session: Any) -> dict[str, Any]:
         "merge_transcript_upto": mtu,
         "transcript": copy.deepcopy(list(getattr(session, "transcript", []) or [])),
         "beat_index": int(getattr(session, "beat_index", 0) or 0),
-        "paused": bool(getattr(session, "paused", False)),
         "audience_trusted": getattr(session, "audience_trusted", None),
         "selected_character_id": str(getattr(session, "selected_character_id", "") or ""),
         "trust_by_character": copy.deepcopy(dict(getattr(session, "trust_by_character", {}) or {})),
         "trust_turn_seq": int(getattr(session, "trust_turn_seq", 0) or 0),
+        "channel_turn_seq": int(getattr(session, "channel_turn_seq", 0) or 0),
         "trust_delayed": copy.deepcopy(getattr(session, "trust_delayed", None))
         if isinstance(getattr(session, "trust_delayed", None), dict)
         else None,
@@ -815,7 +992,6 @@ def _apply_blob(session: Any, blob: dict[str, Any]) -> None:
         session.beat_index = max(0, int(blob.get("beat_index", 0)))
     except (TypeError, ValueError):
         session.beat_index = 0
-    session.paused = bool(blob.get("paused", False))
     at = blob.get("audience_trusted")
     session.audience_trusted = at if at is None or isinstance(at, bool) else None
     session.selected_character_id = str(blob.get("selected_character_id") or "").strip() or getattr(
@@ -827,9 +1003,17 @@ def _apply_blob(session: Any, blob: dict[str, Any]) -> None:
         session.trust_turn_seq = int(blob.get("trust_turn_seq", 0))
     except (TypeError, ValueError):
         session.trust_turn_seq = 0
+    try:
+        session.channel_turn_seq = max(0, int(blob.get("channel_turn_seq", 0)))
+    except (TypeError, ValueError):
+        session.channel_turn_seq = 0
     td = blob.get("trust_delayed")
     session.trust_delayed = copy.deepcopy(td) if isinstance(td, dict) else None
     session.last_engine = blob.get("last_engine")
+
+    from app.session_store import resync_channel_turn_seq_from_transcript
+
+    resync_channel_turn_seq_from_transcript(session)
 
     nt = getattr(session, "narrative_tree", None)
     if not isinstance(nt, dict):
@@ -852,8 +1036,17 @@ def _apply_blob(session: Any, blob: dict[str, Any]) -> None:
         except (TypeError, ValueError):
             ns["storyline_merge_transcript_upto"] = 0
     else:
-        tr_applied = getattr(session, "transcript", []) or []
-        ns["storyline_merge_transcript_upto"] = len(tr_applied) if isinstance(tr_applied, list) else 0
+        # 旧档无并入游标：须按「尚未并入」处理。误用 len(transcript) 会把整条信道判为已并稿，
+        # 导致 start_index < mtu 恒成立、信道撤回全部失败。
+        ns["storyline_merge_transcript_upto"] = 0
+
+    tr_len = len(getattr(session, "transcript", []) or [])
+    try:
+        _mtu = max(0, int(ns.get("storyline_merge_transcript_upto", 0) or 0))
+    except (TypeError, ValueError):
+        _mtu = 0
+    if _mtu > tr_len:
+        ns["storyline_merge_transcript_upto"] = tr_len
 
     total = len(getattr(session, "beats", []) or [])
     if session.beat_index > total:
@@ -872,7 +1065,8 @@ def persist_active_storyline_to_vault(session: Any) -> None:
 def finalize_storylines_after_script_load(session: Any, *, had_disk_snapshot: bool) -> None:
     """
     had_disk_snapshot=True：从旧 session_state 恢复后可能需迁移出一条默认线。
-    False：新会话/新上传，初始化空目录并等待用户新建线。
+    False：新会话/新上传，初始化故事线目录；「原作（对照）」在已绑定作品路径时由 ensure_baseline_storyline_row
+    补全（必要时先创建「原故事线」子目录）。
     """
     ns = _ensure_ns(session)
     if ns.get(STORYLINE_SYS_FLAG):
@@ -942,7 +1136,6 @@ def _fresh_template_blob(session: Any) -> dict[str, Any]:
         sid0 = str(getattr(session, "selected_character_id", "") or "")
     session.transcript = []
     session.beat_index = 0
-    session.paused = False
     session.audience_trusted = None
     session.selected_character_id = sid0
     session.trust_by_character = {}
@@ -1166,7 +1359,6 @@ def _reset_session_to_blank_line(session: Any) -> None:
         ns[k] = copy.deepcopy(v)
     session.transcript = []
     session.beat_index = 0
-    session.paused = False
     session.audience_trusted = None
     session.trust_by_character = {}
     session.trust_turn_seq = 0
@@ -1208,11 +1400,12 @@ def close_storyline_arc_for_storyline(session: Any, storyline_id: str | None) ->
 
 def close_storyline_arc(session: Any) -> dict[str, Any]:
     """
-    对**当前活动**故事线定稿收束：生成长篇终稿（体量≈原作）、梗概元数据；将**本线** script 替换为新稿并重建场次；
-    清空对话支线节点后按新正文重算**本线**调查笔记与线索流程（flow_pages，可选 DeepSeek 摘要）。
+    对**当前活动**故事线定稿收束：生成长篇终稿（体量≈原作）、梗概元数据；将**本线** script 替换为新稿并重建解析；
+    清空对话支线节点后按新正文重算**本线**调查笔记与分页流程（flow_pages），再生成**剧情树**（均在长篇终稿落盘之后）。
     仅存本线 vault / 本线目录；不影响其他平行故事线。
     """
-    from app.llm_deepseek import call_deepseek_chat, deepseek_configured, parse_llm_json
+    from app.llm_deepseek import call_deepseek_chat_with_creator_constraints, deepseek_configured, parse_llm_json
+    from app.narrative_tree_infer import apply_narrative_tree_to_session
     from app.parser import parse_script
     from app.plot_commitments import merge_pending_storyline_transcript_into_script
     from app.session_store import reload_session_script_from_text
@@ -1244,7 +1437,7 @@ def close_storyline_arc(session: Any) -> dict[str, Any]:
         if c:
             tr_lines.append(f"{role}：{c[:400]}")
     digest = "\n".join(tr_lines) if tr_lines else "（尚无对话）"
-    outline = "\n".join(f"- {x}" for x in beat_titles[:24] if x.strip()) or "（场次目录略）"
+    outline = "\n".join(f"- {x}" for x in beat_titles[:24] if x.strip()) or "（标题目录略）"
 
     orig_text = (getattr(session, "script_source_text", None) or "").strip()
     orig_len = len(orig_text)
@@ -1265,25 +1458,28 @@ def close_storyline_arc(session: Any) -> dict[str, Any]:
 
     if deepseek_configured():
         sys_long = (
-            "你是长篇叙事作家。你只处理**当前这一条**平行故事线（周目）：根据「本场次骨架」「**仅本线**观众与角色的信道对话」，"
+            "你是长篇叙事作家。你只处理**当前这一条**平行故事线（周目）：根据「本线故事骨架」「**仅本线**观众与角色的信道对话」，"
             "写出**本线收束后的完整新故事正文**（作为该线终局定稿，将写入**本线**目录并替换当前左侧展示稿）。"
             "不要假设或合并其他平行周目的对话或结局。\n"
             "硬性要求：\n"
-            "1. 用中文；场与场之间用单独一行的 --- 分隔；场标题可用行首 ## 标题。\n"
+            "1. 用中文；段落之间可用单独一行的 --- 分隔；标题可用行首 ## 。\n"
             f"2. 全篇篇幅尽量落在约 {target_lo}～{target_hi} 字（汉字与标点合计可近似理解），与原作整体体量相当。\n"
             "3. 情节须承接对话所促成的人物抉择与关系变化，结局可与原作不同但须自洽。\n"
-            "4. 禁止前言、后记、JSON、Markdown 代码块；正文从第一场写起。"
+            "4. 禁止前言、后记、JSON、Markdown 代码块；正文从开篇写起。"
         )
         excerpt_orig = orig_text[:7000] + ("…（下文略）" if len(orig_text) > 7000 else "")
         user_long = (
             f"【原作长度参考】约 {orig_len} 字；目标新稿约 {target_lo}～{target_hi} 字。\n\n"
-            f"【场次目录】\n{outline}\n\n"
+            f"【标题与片段目录】\n{outline}\n\n"
             f"【本线对话摘录】\n{digest[:16000]}\n\n"
             f"【原作正文节选（人物地名一致，勿全文照抄）】\n{excerpt_orig}\n"
         )
-        mt = min(16384, max(8192, (target_hi // 2) + 4096))
-        raw_long = call_deepseek_chat(
-            sys_long, user_long, timeout=240.0, max_tokens=mt, temperature=0.40
+        mt_budget = min(16384, max(8192, (target_hi // 2) + 4096))
+        _te, mt = effective_llm_max_tokens_and_temperature(
+            "article_gen", budget_max_tokens=mt_budget
+        )
+        raw_long = call_deepseek_chat_with_creator_constraints(
+            sys_long, user_long, session, timeout=240.0, max_tokens=mt, temperature=_te
         )
         if raw_long:
             full_story = _strip_fence(raw_long)
@@ -1302,8 +1498,11 @@ def close_storyline_arc(session: Any) -> dict[str, Any]:
                 f"【新故事正文前 4000 字】\n{full_story[:4000]}\n\n"
                 f"【本线对话摘录】\n{digest[:8000]}\n"
             )
-            raw_meta = call_deepseek_chat(
-                sys_meta, user_meta, timeout=90.0, max_tokens=1200, temperature=0.32
+            _te_m, _mt_m = effective_llm_max_tokens_and_temperature(
+                "article_gen", budget_max_tokens=1200
+            )
+            raw_meta = call_deepseek_chat_with_creator_constraints(
+                sys_meta, user_meta, session, timeout=90.0, max_tokens=_mt_m, temperature=_te_m
             )
             pm = parse_llm_json(raw_meta) if raw_meta else None
             if isinstance(pm, dict):
@@ -1326,10 +1525,11 @@ def close_storyline_arc(session: Any) -> dict[str, Any]:
         reload_session_script_from_text(session, full_story)
         ns = _ensure_ns(session)
         ns["flow_dialogue_branches"] = []
-        # 旧「场记扩写」写入的 beat_story_overlays 按场次下标挂钩；全文替换后若不清理，
+        # 旧扩写层写入的 beat_story_overlays 按下标挂钩；全文替换后若不清理，
         # merge_beat_display_with_overlay 仍会用旧层的 replace/append 盖住新正文，界面看似未变。
         ns["beat_story_overlays"] = {}
         refresh_story_flow_pages(session, use_llm=deepseek_configured())
+        apply_narrative_tree_to_session(session, use_llm=deepseek_configured())
         investigation_refreshed = True
 
     preview_head = ""
@@ -1357,6 +1557,248 @@ def close_storyline_arc(session: Any) -> dict[str, Any]:
         "full_story_applied": bool(full_story),
     }
     return {"ok": True, "closure": out_closure}
+
+
+def _stable_turn_id_from_aud_line(line: dict[str, Any], pair_index: int) -> str:
+    t = line.get("turn_id")
+    if t is not None and str(t).strip() != "":
+        return str(t).strip()
+    return f"legacy-{pair_index}"
+
+
+def _find_truncate_line_index_by_turn_id(tr: list[Any], turn_id: str) -> int | None:
+    want = str(turn_id or "").strip()
+    if not want:
+        return None
+    pair_index = 0
+    i = 0
+    while i < len(tr):
+        line = tr[i]
+        if not isinstance(line, dict):
+            i += 1
+            continue
+        if line.get("role") == "audience":
+            tid = _stable_turn_id_from_aud_line(line, pair_index)
+            pair_index += 1
+            if tid == want:
+                return i
+            nxt = tr[i + 1] if i + 1 < len(tr) else None
+            if isinstance(nxt, dict) and nxt.get("role") == "character":
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+    return None
+
+
+def _find_truncate_line_index_by_round_1based(tr: list[Any], r: int) -> int | None:
+    """第 1 轮 = 首条 audience；从第 r 轮撤回即截断到该 audience 行（含）之前。"""
+    if r < 1:
+        return None
+    if r == 1:
+        return 0
+    pair_index = 0
+    i = 0
+    aud_turn = 0
+    while i < len(tr):
+        line = tr[i]
+        if not isinstance(line, dict):
+            i += 1
+            continue
+        if line.get("role") == "audience":
+            aud_turn += 1
+            _ = _stable_turn_id_from_aud_line(line, pair_index)
+            pair_index += 1
+            if aud_turn == r:
+                return i
+            nxt = tr[i + 1] if i + 1 < len(tr) else None
+            if isinstance(nxt, dict) and nxt.get("role") == "character":
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+    return None
+
+
+def _count_audience_rounds(tr: list[Any]) -> int:
+    n = 0
+    i = 0
+    while i < len(tr):
+        line = tr[i]
+        if not isinstance(line, dict):
+            i += 1
+            continue
+        if line.get("role") == "audience":
+            n += 1
+            nxt = tr[i + 1] if i + 1 < len(tr) else None
+            if isinstance(nxt, dict) and nxt.get("role") == "character":
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+    return n
+
+
+def truncate_channel_transcript_from_line(session: Any, start_index: int) -> dict[str, Any]:
+    """
+    删除 transcript[start_index:]（含），保留前缀。
+    start_index 须为某条 audience 行的下标，或 0 表示清空全部。
+    不得截到 storyline_merge_transcript_upto 之前，以免与已并入成稿范围不一致。
+    """
+    if not get_active_storyline_id(session):
+        return {"ok": False, "error": "请先新建并选中一条故事线"}
+    if is_active_storyline_baseline(session):
+        return {"ok": False, "error": "对照线不可撤回信道。"}
+    raw = getattr(session, "transcript", None)
+    if not isinstance(raw, list):
+        session.transcript = []
+        return {"ok": False, "error": "没有可撤回的信道对话。"}
+    tr = raw
+    n = len(tr)
+    if start_index < 0 or start_index > n:
+        return {"ok": False, "error": "撤回位置无效。"}
+    if start_index == n:
+        return {"ok": True, "transcript_length": n}
+    ns = _ensure_ns(session)
+    try:
+        mtu = max(0, int(ns.get("storyline_merge_transcript_upto", 0) or 0))
+    except (TypeError, ValueError):
+        mtu = 0
+    if mtu > n:
+        mtu = n
+        ns["storyline_merge_transcript_upto"] = mtu
+    if start_index < mtu:
+        return {
+            "ok": False,
+            "error": (
+                "不能撤回到该位置：此前若干行已计入「并入成稿」范围。"
+                "请先在故事线处尝试「撤销上次并稿」，或选择更晚的一条消息撤回。"
+            ),
+        }
+    if start_index > 0:
+        line0 = tr[start_index]
+        if not (isinstance(line0, dict) and line0.get("role") == "audience"):
+            return {"ok": False, "error": "只能从完整轮次的观众消息处截断信道记录。"}
+    del tr[start_index:]
+    new_len = len(tr)
+    if mtu > new_len:
+        ns["storyline_merge_transcript_upto"] = new_len
+    from app.session_store import resync_channel_turn_seq_from_transcript
+
+    resync_channel_turn_seq_from_transcript(session)
+    persist_active_storyline_to_vault(session)
+    return {"ok": True, "transcript_length": new_len, "from_line": start_index}
+
+
+def undo_channel_exchange_from_turn(
+    session: Any,
+    *,
+    turn_id: str | None = None,
+    from_round_1based: int | None = None,
+) -> dict[str, Any]:
+    """从指定 turn_id 或「第 N 轮（1 起算）」起截断信道（含该轮及之后）。"""
+    raw = getattr(session, "transcript", None)
+    if not isinstance(raw, list):
+        session.transcript = []
+        return {"ok": False, "error": "没有可撤回的信道对话。"}
+    tr = raw
+    tid = str(turn_id or "").strip()
+    start: int | None = None
+    if tid:
+        start = _find_truncate_line_index_by_turn_id(tr, tid)
+        if start is None:
+            return {"ok": False, "error": "未找到对应轮次的信道记录（turn_id 无效或已不在当前列表）。"}
+    elif from_round_1based is not None:
+        try:
+            r = int(from_round_1based)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "序号须为正整数。"}
+        if r < 1:
+            return {"ok": False, "error": "序号须从 1 开始。"}
+        max_r = _count_audience_rounds(tr)
+        if max_r < 1:
+            return {"ok": False, "error": "没有可撤回的信道对话。"}
+        if r > max_r:
+            return {"ok": False, "error": f"当前仅有 {max_r} 轮观众消息，序号 {r} 超出范围。"}
+        start = _find_truncate_line_index_by_round_1based(tr, r)
+        if start is None:
+            return {"ok": False, "error": "无法解析该序号对应的截断位置。"}
+    else:
+        return {"ok": False, "error": "请提供 turn_id 或 from_round_1based。"}
+    return truncate_channel_transcript_from_line(session, start)
+
+
+def undo_channel_exchange_from_turn_ids(session: Any, turn_ids: list[Any]) -> dict[str, Any]:
+    """
+    批量撤回：对多枚 turn_id 解析为观众行下标，取最早下标起截断到 transcript 末尾（含该轮及之后）。
+    任一 id 未命中则整笔失败（避免半选状态）。
+    """
+    raw = getattr(session, "transcript", None)
+    if not isinstance(raw, list):
+        session.transcript = []
+        return {"ok": False, "error": "没有可撤回的信道对话。"}
+    tr = raw
+    seen: set[str] = set()
+    ids: list[str] = []
+    for x in turn_ids or []:
+        s = str(x or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        ids.append(s)
+    if not ids:
+        return {"ok": False, "error": "请至少提供一个 turn_id。"}
+    if len(ids) > 64:
+        return {"ok": False, "error": "单次最多勾选 64 轮。"}
+    starts: list[int] = []
+    missing: list[str] = []
+    for tid in ids:
+        idx = _find_truncate_line_index_by_turn_id(tr, tid)
+        if idx is None:
+            missing.append(tid)
+        else:
+            starts.append(idx)
+    if missing:
+        tail = "、".join(missing[:8])
+        if len(missing) > 8:
+            tail += "…"
+        return {"ok": False, "error": f"以下 turn_id 未在记录中找到：{tail}"}
+    if not starts:
+        return {"ok": False, "error": "未找到任一有效 turn_id。"}
+    start = min(starts)
+    out = truncate_channel_transcript_from_line(session, start)
+    if isinstance(out, dict) and out.get("ok"):
+        out["batch_turn_ids"] = ids
+        out["truncate_from_line"] = start
+        out["batch_count"] = len(ids)
+    return out
+
+
+def undo_last_channel_exchange(session: Any) -> dict[str, Any]:
+    """撤回当前活动线下信道记录的最后一轮（观众一句 + 角色一句）。校正并入游标不超过 transcript 长度。"""
+    raw = getattr(session, "transcript", None)
+    if not isinstance(raw, list):
+        session.transcript = []
+        return {"ok": False, "error": "没有可撤回的信道对话。"}
+    tr = raw
+    n = len(tr)
+    if n < 1:
+        return {"ok": False, "error": "没有可撤回的信道对话。"}
+    last = tr[-1]
+    prev = tr[-2] if n >= 2 else None
+    if (
+        isinstance(last, dict)
+        and isinstance(prev, dict)
+        and last.get("role") == "character"
+        and prev.get("role") == "audience"
+    ):
+        return truncate_channel_transcript_from_line(session, n - 2)
+    if isinstance(last, dict) and last.get("role") == "audience":
+        return truncate_channel_transcript_from_line(session, n - 1)
+    return {"ok": False, "error": "信道记录末端格式异常，无法撤回。"}
 
 
 def storylines_meta_for_state_dict(session: Any) -> dict[str, Any]:
@@ -1408,6 +1850,7 @@ def storylines_meta_for_state_dict(session: Any) -> dict[str, Any]:
         "storyline_fork_branches": [],
         "storyline_chat_blocked": bool(ns.get(STORYLINE_SYS_FLAG)) and (not aid or active_baseline),
         "storyline_arc_open": bool(meta.get("arc_open", True)),
+        "storyline_merge_transcript_upto": mtu,
         "storyline_merge_pending_turns": max(0, trn - mtu),
     }
 

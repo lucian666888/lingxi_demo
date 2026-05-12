@@ -4,7 +4,8 @@ import copy
 import re
 from typing import Any
 
-from app.llm_deepseek import call_deepseek_chat, deepseek_configured, parse_llm_json
+from app.deepseek_settings_store import effective_llm_max_tokens_and_temperature
+from app.llm_deepseek import call_deepseek_chat_with_creator_constraints, deepseek_configured, parse_llm_json
 from app.parser import Beat
 
 MAX_BEATS_IN_PROMPT = 36
@@ -28,7 +29,7 @@ _TREE_SYSTEM = """你是叙事结构分析助手。根据用户给出的「场�
       "id": "bp1",
       "after_beat_index": 0,
       "title": "string 转折点短标题",
-      "description": "string 说明观众暂停对话/态度如何与此处衔接（≤120字）",
+      "description": "string 说明观众信道对话/态度如何与此处衔接（≤120字）",
       "branches": [
         {"key": "trusted", "label": "string 信任向含义"},
         {"key": "not_trusted", "label": "string 不信任向含义"}
@@ -39,13 +40,13 @@ _TREE_SYSTEM = """你是叙事结构分析助手。根据用户给出的「场�
 
 子节点字段：
 - id: 小写字母数字下划线，全树唯一
-- label: 场次标题或短说明
-- beat_index: 整数表示对应第几场（从 0 起），无对应场则 null
+- label: 根据全文概括该段的叙事要点（不必照搬场次标题）
+- beat_index: **一律填 null**（此树仅梳理剧情脉络，不与正文场次跳转绑定）
 - kind: root | beat | branch | outcome 之一
 - children: 数组，可空
 
 规则：
-- beat_index 必须落在用户给出的场次编号范围内。
+- 依据「场次摘要 + 剧本文本」整合叙事走向；勿依赖场次编号做界面锚点。
 - branch_points 仅描述剧本中确有分叉潜力之处（例如含 VARIANT、或你判断的戏剧转折）；若无则 branch_points 可为 []。
 - 树以**一条主线递进**为主，分支用 children 表达，不要生成循环。
 """
@@ -89,7 +90,7 @@ def _heuristic_tree(beats: list[Beat]) -> dict[str, Any]:
                     "id": f"bp_{b.index}",
                     "after_beat_index": b.index,
                     "title": f"{b.title} · 叙事分支",
-                    "description": "本场正文含 VARIANT 块；暂停时与角色对话形成的信任倾向，将决定后续呈现信任向或不信任向段落。",
+                    "description": "本场正文含 VARIANT 块；在信道与角色对话形成的信任倾向，将决定后续呈现信任向或不信任向段落。",
                     "branches": [
                         {"key": "trusted", "label": "呈现信任向 VARIANT"},
                         {"key": "not_trusted", "label": "呈现不信任向 VARIANT"},
@@ -249,10 +250,11 @@ def infer_narrative_tree_payload(
     *,
     use_llm: bool = True,
     linear_only: bool = False,
+    session: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     返回 (payload, meta)。payload 含 tree + branch_points；meta 含 source、note。
-    linear_only：观众尚未参与暂停对话时，要求单链主线（本地演示）。
+    linear_only：观众尚未在信道与角色对话时，要求单链主线（本地演示）。
     """
     meta: dict[str, Any] = {"source": "heuristic", "note": None}
     if not beats:
@@ -269,16 +271,18 @@ def infer_narrative_tree_payload(
         user = f"场次结构摘要：\n{summary}\n\n---\n剧本文本（可参考）：\n{excerpt}"
         if linear_only:
             user += (
-                "\n\n【模式约束】观众尚未在「暂停剧情」中与角色发送过消息。"
+                "\n\n【模式约束】观众尚未在信道与角色发送过消息。"
                 "请 tree 为严格单链（除根外每个节点至多一个子节点），表示从首场到后场的主线递进；"
                 "branch_points 必须为 []；不要生成平行抉择支或结局分叉。"
             )
-        raw = call_deepseek_chat(
+        _te, _mt = effective_llm_max_tokens_and_temperature("clue_flow", budget_max_tokens=3200)
+        raw = call_deepseek_chat_with_creator_constraints(
             _TREE_SYSTEM,
             user,
+            session,
             timeout=120.0,
-            max_tokens=3200,
-            temperature=0.2,
+            max_tokens=_mt,
+            temperature=_te,
         )
         parsed = parse_llm_json(raw) if raw else None
         if isinstance(parsed, dict):
@@ -296,6 +300,17 @@ def infer_narrative_tree_payload(
     return h, meta
 
 
+def _strip_tree_beat_navigation_links(node: Any) -> None:
+    """剧情树仅作全文脉络梳理；剥离场次下标，避免前端与正文跳转绑定。"""
+    if not isinstance(node, dict):
+        return
+    node["beat_index"] = None
+    ch = node.get("children")
+    if isinstance(ch, list):
+        for c in ch:
+            _strip_tree_beat_navigation_links(c)
+
+
 def apply_narrative_tree_to_session(session: Any, *, use_llm: bool = True) -> None:
     """写入 session.narrative_tree / narrative_tree_meta。"""
     from app.session_store import has_audience_dialogue
@@ -310,7 +325,7 @@ def apply_narrative_tree_to_session(session: Any, *, use_llm: bool = True) -> No
     if not isinstance(old_dyn, list):
         old_dyn = []
     payload, meta = infer_narrative_tree_payload(
-        text, beats, use_llm=use_llm, linear_only=linear_only
+        text, beats, use_llm=use_llm, linear_only=linear_only, session=session
     )
     if not isinstance(payload.get("dynamic_branches"), list):
         payload["dynamic_branches"] = []
@@ -319,5 +334,8 @@ def apply_narrative_tree_to_session(session: Any, *, use_llm: bool = True) -> No
         payload["dynamic_branches"] = []
     else:
         payload["dynamic_branches"] = copy.deepcopy(old_dyn)
+    tree = payload.get("tree")
+    if isinstance(tree, dict):
+        _strip_tree_beat_navigation_links(tree)
     session.narrative_tree = payload
     session.narrative_tree_meta = meta

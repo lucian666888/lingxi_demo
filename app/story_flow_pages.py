@@ -1,34 +1,75 @@
-"""按场次正文分页（约 400 字/页），DeepSeek 生成每页摘要，供流程图展示。"""
+"""按正文分页（默认约 400 字/页，可由 READING_PAGE_CHARS 调整），供阅读与流程图节点对齐。
+
+流程图（use_llm=True）：**单次** DeepSeek——在尽量完整的【全文正文】上先生成 **clue_vein（仅因果链文案）**，
+再生成与分页对齐的 **summaries**；前端用 summaries 拼 Mermaid，调查区只展示与流程图对齐的因果链。"""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from app.llm_deepseek import call_deepseek_chat, deepseek_configured, parse_llm_json
+from app.deepseek_settings_store import effective_llm_max_tokens_and_temperature
+from app.llm_deepseek import call_deepseek_chat_with_creator_constraints, deepseek_configured, parse_llm_json
 from app.narrative_engine import render_beat_body
 from app.parser import Beat
+from app.reading_settings import reading_page_chars
 from app.session_store import has_audience_dialogue
 from app.text_paging import split_text_into_pages
 
-PAGE_CHARS = 400
+# 单次入模正文上限（超出则头尾节选）；已放宽以尽量整书入模，仍受 API 硬限制
+_FLOW_FULL_SCRIPT_MAX_CHARS = 2_000_000
 
 _DIALOGUE_ARC_SYSTEM = """你是叙事结构编辑。观众刚在剧本某一「分页锚点」处与角色发生了对话；请为**流程图**写**恰好一个**节点文案（不是改写剧本正文）：用一句话概括「观众这句话促使角色做出的**那一种**改变或抉择倾向」——重在**变**（例如改走捷径、改信某人、暂缓行动等），勿写成长链。
 硬性要求：
 1. 只输出一行 JSON 对象，不要 Markdown，不要其它文字。
 2. 格式严格为：{"nodes":[{"label":"不超过24字"}]}，且 **nodes 长度必须为 1**。
-3. 该 label 须紧扣观众话与角色当场回应中的**可执行改变**（勿复述观众原句）；可暗示更好或更坏的余波，但不要排多步剧情。
+3. 该 label 须紧扣观众话与角色**当下回应**中的**可执行改变**（勿复述观众原句）；可暗示更好或更坏的余波，但不要排多步剧情。
 4. 勿引入剧本人物表以外的重要新人名；勿编造与全文脉络明显矛盾的硬情节。
-5. 这是**当前故事线**上的一条记录：同一故事线里跨多场、多句对话会各自挂一条简单节点，共同累积成「新故事」的线索脉络。"""
+5. 这是**当前故事线**上的一条记录：多次对话会各自挂一条简单节点，共同累积成线索脉络。"""
 
-_SUMMARY_SYSTEM = """你是剧本编辑。你会先看到「全文脉络」（场次目录 + 正文节选/全貌），再看到本批待摘要的各「页」正文（每页约400字内）。
-请先结合全文统一理解故事主线、人物关系与前后因果，再为**本批每一页**各写一句「剧情梗概」（不超过 22 个字）：
-- 概括该页在**整体叙事**中的推进（本页新信息、冲突或转折），避免只凭该页片段断章取义；
-- 与前后情节指称一致，勿编造全文未出现的设定；
-- 禁止照搬该页开头的句式凑字数；禁止写成舞台指示独占一句；
-- 禁止「（剧中人）」「（旁白）」等括注；人物只写姓名。
-只输出一个 JSON 对象，不要 Markdown 代码块，不要其它文字。格式严格为：
-{"summaries":["摘要1","摘要2",...]}
-其中 summaries 数组长度必须与输入的页数完全一致。"""
+_FULL_FLOW_SUMMARY_SYSTEM = """你是剧本结构编辑。你会收到【完整正文】（或仅在过长时头尾节选+省略说明）以及【阅读页序列表】。
+
+目标：为**线索流程图**生成节点文案；调查笔记区只展示与流程图一致的情节链，不写综述散文。
+
+规则：
+1. 输出**唯一**一个 JSON 对象，不要 Markdown 代码块，不要其它文字。
+2. 格式严格为：{"clue_vein":"……","summaries":["摘要0","摘要1",...]}
+3. **clue_vein**（仅因果链，供文字区与流程图对齐）：**只写一条**用「→」或「->」串联的关键情节链（谁在何时做了什么、出现了什么物证/转折）；一句一节，连贯覆盖主线悬念推进。**禁止**单独撰写「主线：」「副线：」「悬念与伏笔：」等大段综述；**禁止**结尾主题升华句（如「全文围绕……友谊」）。正文极短则从简，但仍须为箭头链。勿编造未出现的关键情节或人物。
+4. **summaries**：长度必须与阅读页总数完全一致，下标 i 对应序列表第 i 行；每条不超过 22 字，且必须与即将绘制的流程图节点语义一致——**只写可画成框外事推进或线索物件**（动作、发现、对峙、抉择）；**禁止**整页仅用内心情绪、抽象勇气或友谊主题句概括；勿只抄页首无关句。
+5. 禁止「（剧中人）」「（旁白）」等括注；每条摘要只承接前文已发生内容。"""
+
+
+def _extract_causal_chain_clue_vein(text: str) -> str:
+    """
+    调查笔记只保留与流程图一致的「因果链」：兼容旧模型输出的「因果链：…」包裹格式，
+    去掉主线/副线/悬念综述与主题尾巴。
+    """
+    s = (text or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"因果链\s*[：:]\s*", s)
+    if m:
+        t = s[m.end() :].strip()
+        for cut in (
+            "全文围绕",
+            "全文主旨",
+            "主题思想",
+            "主题：",
+            "\n\n主线",
+            "\n\n副线",
+            "\n\n悬念",
+            "\n悬念与伏笔",
+        ):
+            i = t.find(cut)
+            if i >= 0:
+                t = t[:i].strip()
+        return t.strip().rstrip("。").strip()
+    if "→" in s or "->" in s:
+        lines = [ln.strip() for ln in s.splitlines() if "→" in ln or "->" in ln]
+        if lines:
+            return "\n".join(lines).strip()
+        return s
+    return ""
 
 
 def _clean_summary_for_display(s: str, max_len: int = 28) -> str:
@@ -49,14 +90,14 @@ def _clean_summary_for_display(s: str, max_len: int = 28) -> str:
 
 
 def _assembled_script_for_session(session: Any) -> str:
-    """与分页同源：已渲染 VARIANT 的整场正文拼接，供摘要模型建立全文语境。"""
+    """与分页同源：已渲染 VARIANT 的正文拼接，供摘要模型建立全文语境。"""
     beats: list[Beat] = list(getattr(session, "beats", []) or [])
     st = {"audience_trusted": getattr(session, "audience_trusted", None)}
     if beats:
         parts: list[str] = []
         for b in beats:
             body = render_beat_body(b.body or "", st)
-            title = (getattr(b, "title", None) or "").strip() or f"第{int(b.index) + 1}场"
+            title = (getattr(b, "title", None) or "").strip() or "正文"
             parts.append(f"## {title}\n\n{body}")
         return "\n\n---\n\n".join(parts).strip()
     return (getattr(session, "script_source_text", None) or "").strip()
@@ -67,11 +108,11 @@ def _beats_outline_lines(beats: list[Beat], max_lines: int = 48) -> str:
         return ""
     lines: list[str] = []
     for b in beats[:max_lines]:
-        t = (getattr(b, "title", None) or "").strip() or f"第{int(b.index) + 1}场"
-        lines.append(f"- 第{int(b.index) + 1}场：{t}")
+        t = (getattr(b, "title", None) or "").strip() or "正文"
+        lines.append(f"- {t}")
     if len(beats) > max_lines:
-        lines.append(f"- …共 {len(beats)} 场，目录已截断…")
-    return "【场次目录】\n" + "\n".join(lines)
+        lines.append(f"- …共 {len(beats)} 段标题已截断…")
+    return "【标题】\n" + "\n".join(lines)
 
 
 def _global_context_block(session: Any, *, head_chars: int = 5200, tail_chars: int = 3600) -> str:
@@ -94,7 +135,7 @@ def _global_context_block(session: Any, *, head_chars: int = 5200, tail_chars: i
         else:
             body = (
                 full[:head_chars]
-                + f"\n\n……（全文此处省略约 {omit} 字；请结合已给头尾与场次目录推断中段脉络，勿编造具体未展示情节）……\n\n"
+                + f"\n\n……（全文此处省略约 {omit} 字；请结合已给头尾与上文脉络推断中段情节，勿编造具体未展示内容）……\n\n"
                 + full[-tail_chars:]
             )
     parts = [outline] if outline else []
@@ -102,8 +143,28 @@ def _global_context_block(session: Any, *, head_chars: int = 5200, tail_chars: i
     return "\n\n".join(parts).strip()
 
 
+def _full_script_block_for_flow_summary(session: Any) -> str:
+    """流程图单次摘要：尽量塞入全稿；过长则头尾节选（与阅读页锚点表配合）。"""
+    full = _assembled_script_for_session(session)
+    if not full:
+        return ""
+    cap = _FLOW_FULL_SCRIPT_MAX_CHARS
+    if len(full) <= cap:
+        return full
+    mid = 140
+    half = (cap - mid) // 2
+    head = half
+    tail = half
+    omit = len(full) - head - tail
+    return (
+        full[:head]
+        + f"\n\n……（正文此处省略约 {omit} 字；写摘要须基于已展示头尾与整体脉络，勿编造未展示细节）……\n\n"
+        + full[-tail:]
+    )
+
+
 def _first_sentence_tease(text: str, max_len: int = 52) -> str:
-    """本地无 DeepSeek 时：从正文取首句可读梗概，避免列表只剩「第几场」。"""
+    """本地无 DeepSeek 时：从正文取首句可读梗概。"""
     raw = (text or "").replace("\r\n", "\n").strip()
     if not raw:
         return ""
@@ -132,10 +193,11 @@ def _first_sentence_tease(text: str, max_len: int = 52) -> str:
 def _compute_pages_raw(session: Any) -> list[dict[str, Any]]:
     st = {"audience_trusted": getattr(session, "audience_trusted", None)}
     beats: list[Beat] = list(getattr(session, "beats", []) or [])
+    pc = reading_page_chars()
     out: list[dict[str, Any]] = []
     for b in beats:
         body = render_beat_body(b.body or "", st)
-        chunks = split_text_into_pages(body, PAGE_CHARS)
+        chunks = split_text_into_pages(body, pc)
         for ci, ch in enumerate(chunks):
             one = ch.replace("\n", " ").strip()
             sn = one[:100] + ("…" if len(one) > 100 else "")
@@ -155,94 +217,104 @@ def _compute_pages_raw(session: Any) -> list[dict[str, Any]]:
 
 
 def _heuristic_summaries(pages: list[dict[str, Any]]) -> None:
-    for p in pages:
-        bi = int(p.get("beat_index", 0))
-        ci = int(p.get("chunk_index", 0))
+    for off, p in enumerate(pages):
         ex = str(p.get("excerpt") or p.get("snippet") or "")
         tease = _first_sentence_tease(ex, 52)
-        p["summary"] = tease if tease else f"第{bi + 1}场·第{ci + 1}屏"
+        p["summary"] = tease if tease else f"第{off + 1}段"
 
 
-def _summarize_pages_llm_fixed(pages: list[dict[str, Any]], session: Any = None) -> None:
+def _summarize_pages_llm_fixed(pages: list[dict[str, Any]], session: Any = None) -> str | None:
+    """单次 API：全文（或头尾节选）+ 阅读页序列表 → 全文 clue_vein + 与页数等长的 summaries。返回 clue_vein 或 None。"""
     if not pages:
-        return
+        return None
     if not deepseek_configured():
         _heuristic_summaries(pages)
-        return
-    global_preface = ""
-    if session is not None:
-        global_preface = _global_context_block(session)
-    batch = 24
-    summaries: list[str] = []
-    for off in range(0, len(pages), batch):
-        chunk = pages[off : off + batch]
-        lines = []
-        for j, p in enumerate(chunk):
-            ex = str(p.get("excerpt") or p.get("snippet") or "")[:360]
-            lines.append(f"[页{off + j}] {ex}")
-        trust_hint = ""
-        if session is not None:
-            from app.session_store import get_char_dict
-            from app.trust_state import ensure_trust_state
+        return None
+    if session is None:
+        _heuristic_summaries(pages)
+        return None
 
-            cid = str(getattr(session, "selected_character_id", "") or "")
-            ch = get_char_dict(session, cid)
-            if ch:
-                from app.trust_levels import trust_label
-                from app.trust_narrative_tone import trust_level_from_state
+    script_block = _full_script_block_for_flow_summary(session)
+    if not script_block.strip():
+        _heuristic_summaries(pages)
+        return None
 
-                st0 = ensure_trust_state(session, cid, ch)
-                tl = trust_level_from_state(st0)
-                trust_hint = (
-                    f"【氛围参考】当前角色对观众信任度：**{tl}/5（{trust_label(tl)}）**。"
-                    "摘要用词可略冷/略暖以呼应，但不得改写每页客观剧情。\n\n"
-                )
-        global_block = (
-            ("【以下为全文脉络·写摘要前必须先读】\n" + global_preface + "\n\n---\n\n")
-            if global_preface
-            else ""
+    trust_hint = ""
+    from app.session_store import get_char_dict
+    from app.trust_state import ensure_trust_state
+
+    cid = str(getattr(session, "selected_character_id", "") or "")
+    ch = get_char_dict(session, cid)
+    if ch:
+        from app.trust_levels import trust_label
+        from app.trust_narrative_tone import trust_level_from_state
+
+        st0 = ensure_trust_state(session, cid, ch)
+        tl = trust_level_from_state(st0)
+        trust_hint = (
+            f"【氛围参考】当前角色对观众信任度：**{tl}/5（{trust_label(tl)}）**。"
+            "摘要用词可略冷/略暖以呼应，但不得改写每页客观剧情。\n\n"
         )
-        user = (
-            global_block
-            + trust_hint
-            + "以下为**本批**须按序各写一句梗概的页（共 "
-            + str(len(chunk))
-            + " 页）。页码为全书连续序号，请结合上文全文脉络判断每页在整体故事中的作用：\n"
-            + "\n".join(lines)
-        )
-        raw = call_deepseek_chat(
-            _SUMMARY_SYSTEM,
-            user,
-            timeout=100.0,
-            max_tokens=1600,
-            temperature=0.2,
-        )
-        parsed = parse_llm_json(raw) if raw else None
-        part: list[str] = []
-        if isinstance(parsed, dict):
-            arr = parsed.get("summaries")
-            if isinstance(arr, list):
-                raw_parts = [str(x).strip() for x in arr]
-                part = raw_parts[: len(chunk)]
-        while len(part) < len(chunk):
-            part.append("（摘要略）")
-        part = part[: len(chunk)]
-        cleaned_part = [_clean_summary_for_display(str(x).strip()[:24], max_len=28) for x in part]
-        summaries.extend(cleaned_part)
+
+    n = len(pages)
+    row_lines: list[str] = []
     for i, p in enumerate(pages):
-        if i < len(summaries) and summaries[i]:
-            p["summary"] = _clean_summary_for_display(str(summaries[i])[:28], max_len=28)
+        ex = str(p.get("excerpt") or p.get("snippet") or "").replace("\r", " ").strip()
+        anchor = ex[:72] + ("…" if len(ex) > 72 else "")
+        row_lines.append(f"{i}\t{p.get('beat_index')}\t{p.get('chunk_index')}\t{anchor}")
+
+    user = (
+        trust_hint
+        + "【完整正文】\n"
+        + script_block
+        + "\n\n【阅读页序列表】共 "
+        + str(n)
+        + " 页。每行：序号\\t场索引\\t屏索引\\t该页正文开头片段（与上方全文对位）。"
+        + " 输出 JSON 须同时含 clue_vein 与 summaries；summaries[i] 必须严格对应序号 i。\n"
+        + "\n".join(row_lines)
+    )
+
+    budget = min(131_072, max(8_000, n * 96 + 12_000 + min(len(script_block) // 4, 48_000)))
+    _te, mt_preset = effective_llm_max_tokens_and_temperature("clue_flow", budget_max_tokens=budget)
+    max_toks = max(int(mt_preset), min(131_072, int(budget)))
+    raw = call_deepseek_chat_with_creator_constraints(
+        _FULL_FLOW_SUMMARY_SYSTEM,
+        user,
+        session,
+        timeout=600.0,
+        max_tokens=max_toks,
+        temperature=_te,
+    )
+    parsed = parse_llm_json(raw) if raw else None
+    clue_vein_out: str | None = None
+    summaries: list[str] = []
+    if isinstance(parsed, dict):
+        cv = parsed.get("clue_vein")
+        if isinstance(cv, str) and cv.strip():
+            extracted = _extract_causal_chain_clue_vein(cv.strip())
+            clue_vein_out = extracted if extracted else None
+        arr = parsed.get("summaries")
+        if isinstance(arr, list):
+            summaries = [str(x).strip() for x in arr]
+    summaries = summaries[:n]
+    while len(summaries) < n:
+        summaries.append("")
+
+    for i, p in enumerate(pages):
+        s = summaries[i] if i < len(summaries) else ""
+        if s:
+            p["summary"] = _clean_summary_for_display(s[:28], max_len=28)
         else:
-            bi = int(p.get("beat_index", 0))
-            ci = int(p.get("chunk_index", 0))
             ex = str(p.get("excerpt") or p.get("snippet") or "")
             tease = _first_sentence_tease(ex, 52)
-            p["summary"] = tease if tease else f"第{bi + 1}场·第{ci + 1}屏"
+            p["summary"] = tease if tease else f"第{i + 1}段"
+
+    return clue_vein_out
 
 
 def refresh_story_flow_pages(session: Any, *, use_llm: bool = False) -> None:
     """
-    写入 narrative_state.flow_pages；可选 DeepSeek 为每页写摘要。
+    写入 narrative_state.flow_pages；use_llm=True 时单次 DeepSeek：全文线索脉络 clue_vein + 各阅读页 summaries（供流程图）。
     保留仍有效的 flow_dialogue_branches（from_page_id 仍存在于新分页中）。
     """
     pages = _compute_pages_raw(session)
@@ -257,16 +329,28 @@ def refresh_story_flow_pages(session: Any, *, use_llm: bool = False) -> None:
     else:
         new_ids = {str(p["id"]) for p in pages}
         kept = [b for b in old_list if isinstance(b, dict) and str(b.get("from_page_id") or "") in new_ids]
+    clue_vein: str | None = None
     if use_llm:
-        _summarize_pages_llm_fixed(pages, session)
+        clue_vein = _summarize_pages_llm_fixed(pages, session)
     else:
         _heuristic_summaries(pages)
     ns["flow_pages"] = pages
     ns["flow_dialogue_branches"] = kept
+    if clue_vein:
+        ns["flow_clue_vein"] = clue_vein
+    else:
+        ns.pop("flow_clue_vein", None)
     ns["flow_pages_meta"] = {
-        "page_chars": PAGE_CHARS,
-        "summaries_source": "deepseek" if use_llm and deepseek_configured() else "local",
+        "page_chars": reading_page_chars(),
+        "summaries_source": (
+            "deepseek_fulltext_clue_vein"
+            if use_llm and deepseek_configured() and clue_vein
+            else "deepseek_fulltext_once"
+            if use_llm and deepseek_configured()
+            else "local"
+        ),
         "page_count": len(pages),
+        "clue_vein_present": bool(clue_vein),
     }
 
 
@@ -361,19 +445,21 @@ def enrich_last_dialogue_branch_arc(
         ut = (user_text or "").strip()[:400]
         rep = (character_reply or "").strip()[:420]
         user = (
-            f"【当前场次】{beat_title}\n\n"
+            f"【正文标题】{beat_title}\n\n"
             f"【分页锚点正文摘录】\n{excerpt or '（略）'}\n\n"
             f"【观众原话】\n{ut}\n\n"
-            f"【角色当场回应】\n{rep or '（略）'}\n\n"
+            f"【角色回应】\n{rep or '（略）'}\n\n"
             f"【全文脉络节选·写节点前须扫一眼】\n{(ctx or '（无）')[:4200]}\n\n"
             "【支线意图】输出**恰好一个**流程图节点：概括本句观众话促使角色做出的**单一改变**（重在变）。不要输出多步节点链。"
         )
-        raw = call_deepseek_chat(
+        _te, _mt = effective_llm_max_tokens_and_temperature("clue_flow", budget_max_tokens=220)
+        raw = call_deepseek_chat_with_creator_constraints(
             _DIALOGUE_ARC_SYSTEM,
             user,
+            session,
             timeout=55.0,
-            max_tokens=220,
-            temperature=0.38,
+            max_tokens=_mt,
+            temperature=_te,
         )
         parsed = parse_llm_json(raw) if raw else None
         nodes = _parse_dialogue_arc_nodes(parsed)

@@ -1,0 +1,32 @@
+# 用法：
+#   1. 把下面三处路径改成你服务器上真实项目目录（与 nginx proxy_pass 端口一致）
+#   2. sudo cp lingxi-demo.service.example /etc/systemd/system/lingxi-demo.service
+#   3. sudo systemctl daemon-reload && sudo systemctl enable --now lingxi-demo
+#
+# 项目目录示例：/home/lucian/projects/lingxi_demo
+
+[Unit]
+Description=Lingxi demo (FastAPI + Gunicorn)
+After=network.target
+
+[Service]
+Type=notify
+User=lucian
+Group=lucian
+WorkingDirectory=/home/lucian/projects/lingxi_demo
+EnvironmentFile=/home/lucian/projects/lingxi_demo/.env
+ExecStart=/home/lucian/projects/lingxi_demo/venv/bin/gunicorn app.main:app \
+  -k uvicorn.workers.UvicornWorker \
+  -w 2 \
+  -b 127.0.0.1:8765 \
+  --timeout 300 \
+  --access-logfile - \
+  --error-logfile -
+Restart=always
+RestartSec=5
+
+# 安全：禁止获得新权限（可选）
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
